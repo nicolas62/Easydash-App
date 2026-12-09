@@ -6,6 +6,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../services/pushService', () => ({ unsubscribeCurrentDevice: vi.fn(async () => {}) }));
 
+// Lets a test hold a save right after its key has been encrypted (real encryption, delayed result)
+const encryptionGate = vi.hoisted(() => ({
+    hold: null as null | { reached: () => void; release: Promise<void> },
+}));
+vi.mock('../services/cryptoService', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../services/cryptoService')>();
+    return {
+        ...actual,
+        encryptData: async (value: string) => {
+            const encrypted = await actual.encryptData(value);
+            const hold = encryptionGate.hold;
+            if (hold) {
+                hold.reached();
+                await hold.release;
+            }
+            return encrypted;
+        },
+    };
+});
+
 import { useSettings } from './useSettings';
 import {
     encryptData,
@@ -54,6 +74,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    encryptionGate.hold = null;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
 });
@@ -180,6 +201,25 @@ describe('reset', () => {
         expect(localStorage.getItem('analytics_consent')).toBe('denied');
         expect(localStorage.getItem('other_site_key')).toBe('x');
         expect(sessionStorage.getItem('easydash_push_token')).toBeNull();
+        expect(getSecretApiKey()).toBe('');
+    });
+
+    it('a save still encrypting its key cannot bring the configuration back after the reset', async () => {
+        const { result } = await renderLoaded();
+        let reached!: () => void;
+        let release!: () => void;
+        const saveIsWaiting = new Promise<void>(r => { reached = r; });
+        encryptionGate.hold = { reached, release: new Promise<void>(r => { release = r; }) };
+
+        act(() => result.current.setSettings(s => ({ ...s, jeedomUrl: 'https://jeedom.example.com', apiKey: 'K9' })));
+        await saveIsWaiting; // the key is encrypted, the save has not written anything yet
+
+        await act(async () => { await result.current.performResetConfig(); });
+        encryptionGate.hold = null;
+        release();
+        await new Promise(r => setTimeout(r, 0)); // let the pending save run to its end
+
+        expect(localStorage.getItem('jeedom_settings')).toBeNull();
         expect(getSecretApiKey()).toBe('');
     });
 });

@@ -38,6 +38,8 @@ export function useSettings() {
   // Track the last plaintext keys we encrypted to avoid re-encrypting on unrelated changes
   const prevApiKeyRef = useRef<string>('');
   const prevImgbbKeyRef = useRef<string>('');
+  // Set once a reset has started: a save still waiting for its encryption must not bring the configuration back
+  const resettingRef = useRef(false);
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -72,6 +74,7 @@ export function useSettings() {
     if (!isSettingsLoaded) return;
 
     const saveSettings = async () => {
+      if (resettingRef.current) return;
       const settingsToSave: AppSettings = { ...settings };
       const effectiveApiKey = (settings.apiKey || getSecretApiKey()).trim();
       const effectiveImgbbKey = (settings.imgbbApiKey || getSecretImgbbKey()).trim();
@@ -101,6 +104,7 @@ export function useSettings() {
       if (effectiveApiKey) {
         setSecretApiKey(effectiveApiKey);
         settingsToSave.apiKey = await persistSecret(effectiveApiKey, storedParsed.apiKey, prevApiKeyRef);
+        if (resettingRef.current) return;
       } else {
         clearSecretApiKey();
         prevApiKeyRef.current = '';
@@ -116,6 +120,8 @@ export function useSettings() {
         settingsToSave.imgbbApiKey = '';
       }
 
+      // The keys are encrypted asynchronously: a reset may have started in the meantime
+      if (resettingRef.current) return;
       writeJSON(SETTINGS_KEY, settingsToSave);
 
       // Purge any plaintext keys from React state immediately after persisting
@@ -178,6 +184,7 @@ export function useSettings() {
   };
 
   const performResetConfig = async () => {
+    resettingRef.current = true;
     // Remove this device's push subscription first (needs the API key to compute the scope)
     try { await unsubscribeCurrentDevice(); } catch { /* ignore */ }
 
