@@ -2,6 +2,44 @@
 
 All notable changes to EasyDash are documented here.
 
+## [1.1.0] — 2026-12-09
+
+### Nouveautés
+- **Widget « Envoi de message »** : un champ de saisie qui envoie le texte à une commande action de sous-type message de Jeedom, typiquement « Dire » du plugin Annonces Cast pour faire parler une enceinte. Plusieurs destinataires au choix (pastilles, dernier choix mémorisé sur l'appareil), bouton « Urgent » (passe outre les heures calmes d'Annonces Cast), volume fixe optionnel, envoi avec Entrée (Maj+Entrée pour un retour à la ligne en taille Grand), « Envoyé à … » ou l'erreur de Jeedom affichés sur le widget. Le titre (options) et le message sont envoyés séparément ; une autre commande que celles d'Annonces Cast reçoit le texte seul ; pas de nouvel essai par l'API HTTP quand la commande a refusé le message ou a pu le recevoir ; la commande n'est jamais lue par le rafraîchissement (la lire l'exécuterait).
+
+### Sécurité
+- **Dépendances** : `react-router-dom ^7.18.7` (GHSA-mjj8-rxh9-q8f5, GHSA-8wpx-2pj4-ggvx, GHSA-7m2v-44vx-v55w, GHSA-x8j4-g9rr-8j87 — alertes Dependabot #60 à #63 — ainsi que GHSA-2rq8-3rm6-2w8f et GHSA-qhgm-jj2j-75wj), `terser ^5.51.3` (GHSA-6jpm-p5cq-9q44, alerte #65). `firebase` (non utilisé) retiré, ce qui élimine `websocket-driver` (critique) et les overrides `protobufjs` / `@grpc/grpc-js` / `websocket-driver`. Overrides restants en `^` (plus de saut de version majeure involontaire). `minimatch 11.0.12` (GHSA-3924-r96c-gp9w, alerte #64, dépendance de build).
+- **Proxy Jeedom / caméra (anti-SSRF)** : métadonnées cloud bloquées sous toutes leurs notations (IPv4-mapped, NAT64, `fd00:ec2::254`…), vérification de l'IP au moment de la connexion (pas de DNS rebinding), `/api/proxy` limité à `jeeApi.php` et à GET/POST, limitation de débit par IP, durée et taille des réponses plafonnées (fin des flux MJPEG bufferisés sans limite), réponses jamais servies en HTML, redirections signalées clairement. Nouvelle option `PROXY_BLOCK_PRIVATE_NETWORKS` pour les instances publiques ; un Jeedom local en HTTP reste joignable par défaut.
+- **Notifications push** : ID d'appareil = SHA-256 de l'endpoint (deux appareils Chrome/Android, Firefox ou Safari s'écrasaient mutuellement), cloisonnement par foyer (dérivé de la clé API Jeedom) pour la diffusion, la liste et la suppression des appareils, limite de diffusion par foyer, endpoints push limités aux hôtes publics en HTTPS, écriture atomique du fichier d'abonnements, migration automatique des anciens abonnements.
+- **Caméras** : la clé API Jeedom n'est plus ajoutée qu'aux URL servies par Jeedom (jamais à une caméra ou un service tiers) ; les flux externes ne sont plus mis en cache par le service worker.
+- **Import de configuration** : un fichier sans clé API pointant vers une autre URL Jeedom ne réutilise plus la clé actuelle sans confirmation ; un import sans PIN ne supprime plus la protection admin ; la restauration Google Drive est validée.
+- **TLS** : `ALLOW_INSECURE_TLS` ne s'applique plus qu'au proxy Jeedom/caméra (et non plus à tout le processus, Web Push compris).
+- **Google Drive** : `gapi-script` (non maintenu, `eval`) remplacé par l'API REST Drive ; Google Identity Services n'est plus chargé au démarrage pour tous les visiteurs, uniquement à l'ouverture de l'onglet Sauvegarde.
+- **Cookies (RGPD)** : retrait du consentement depuis les mentions légales, expiration du choix après 13 mois, boutons Accepter / Refuser équivalents. Consentement explicite avant toute publication d'image sur catbox.moe.
+- **Docker** : exécution sans root, `npm ci`, image d'exécution limitée aux dépendances serveur, `HEALTHCHECK`, arrêt propre sur SIGTERM.
+
+### Corrections de bugs
+- **Accès en HTTP sur le réseau local** (`http://ip:3000`) : l'ajout d'un dashboard/widget faisait planter l'application et les réglages contenant une clé API n'étaient jamais enregistrés (APIs réservées aux contextes sécurisés). Repli sans `crypto.randomUUID` ni Web Crypto, avec avertissement dans les réglages.
+- **Alertes** : plus de plantage de l'application à la première notification sur Chrome Android / Safari iOS ; règles créées, modifiées ou désactivées prises en compte immédiatement (sans recharger) ; notifications push envoyées même sans avoir ouvert l'onglet Alertes depuis le démarrage.
+- **Données Jeedom** : plus de rechargement complet de la structure Jeedom à chaque déplacement de widget, modification ou changement de thème ; les valeurs temps réel ne sont plus écrasées par des valeurs vides ; lecture des valeurs par lot (`cmd::execCmd` avec plusieurs ID, repli automatique).
+- **Commandes et scénarios** : plus de double exécution après un timeout (pas de nouvel essai HTTP quand la commande a pu partir) ; les erreurs Jeedom ne sont plus prises pour des valeurs ou des succès ; messages d'erreur explicites (contenu mixte HTTPS/HTTP, certificat auto-signé, erreur du proxy).
+- **Graphiques** : la dernière heure (deux en été) manquait — bornes envoyées en heure locale, agrégation journalière par jour local, dates compatibles Safari.
+- **Réinitialisation** : supprime désormais aussi les règles et l'historique d'alertes, le cache Jeedom, les verrouillages et l'abonnement push de l'appareil.
+- **Mises à jour** : plus de rechargement forcé à la première visite ni pendant une édition ; un chunk disparu après déploiement recharge la page au lieu d'un écran blanc ; écran de secours en cas d'erreur inattendue.
+- **Stockage** : données corrompues ou quota dépassé ne font plus planter l'application.
+- **Widgets (tactile & accessibilité)** : hors mode édition, un balayage commencé sur un widget fait de nouveau défiler le dashboard (`touch-action: none` réservé au mode édition), et les lecteurs d'écran n'annoncent plus chaque widget comme un « bouton désactivé ».
+
+### Performances & Améliorations
+- Modales chargées à l'ouverture seulement, Recharts chargé uniquement si un graphique est affiché, comparaison des widgets en O(1).
+- Logo de 6,3 Mo remplacé par des images optimisées (icônes PWA 192/512 + maskable, favicon, badge de notification, image de partage 1200×630), un seul manifeste, orientation libre pour les tablettes murales.
+- Caméras : flux arrêtés hors écran ou onglet masqué ; URL relatives (`/plugins/camera/...`) résolues avec l'URL Jeedom de l'appareil (local ou externe).
+- WebSocket : reconnexion immédiate au retour du réseau ou de l'onglet.
+- Serveur : cache long des assets, 404 JSON sur `/api/*`, `trust proxy`.
+- Qualité : tests automatisés à chaque PR et avant chaque publication — unitaires et d'intégration (Vitest : logique, hooks, services, serveur HTTP réel contre un faux Jeedom), navigateur (Playwright, dans un contexte sécurisé et en HTTP sur le réseau local), image Docker (utilisateur non-root, healthcheck, migration du volume, arrêt propre) ; publication Docker conditionnée à la CI, tag de version immuable, Dependabot, actions épinglées, version unique issue de `package.json`, `console.log` retirés du build.
+- Serveur découpé en `createApp()` (configuration, application, démarrage) pour être testable sans effet de bord.
+
+---
+
 ## [1.0.2] — 2026-11-16
 
 ### Corrections de bugs

@@ -1,13 +1,76 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { JeedomEqLogic, JeedomCommand, JeedomScenario, AppSettings, WidgetConfig } from '../types';
 import { fetchJeedomFullData, fetchSpecificCommandValues, fetchJeedomScenarios } from '../services/jeedomService';
 import { jeedomWs } from '../services/jeedomWs';
+import { getSecretApiKey } from '../services/cryptoService';
 import { ToastType } from '../components/Toast';
+import { readJSON, writeJSON } from '../utils/storage';
+import { normalizeJeedomUrl } from '../utils/jeedomUrl';
+
+const EQLOGICS_KEY = 'jeedom_eqLogics';
+
+/** Command ids a widget needs to display its values. */
+export function getWidgetCommandIds(w: WidgetConfig): string[] {
+    const ids: (string | undefined)[] = [];
+    switch (w.type) {
+        case 'info': ids.push(w.infoId, w.commandId); break;
+        case 'toggle':
+        case 'action': ids.push(w.infoId); break;
+        case 'thermostat': ids.push(w.currentTempCmdId, w.setpointCmdId, w.stateCmdId, w.modeInfoCmdId); break;
+        case 'slider': ids.push(w.sliderInfoId); break;
+        case 'weather': ids.push(w.tempCmdId, w.conditionCmdId, w.minCmdId, w.maxCmdId); break;
+        case 'shutter': ids.push(w.shutterPositionInfoId); break;
+        case 'alarm': ids.push(w.alarmStateId); break;
+    }
+    ids.push(w.displayInfoId);
+    return ids.filter((id): id is string => !!id && String(id).trim() !== '').map(String);
+}
+
+/** Keeps only the fields the UI needs: the full Jeedom structure can exceed the storage quota. */
+function toStoredEqLogics(eqs: JeedomEqLogic[]): JeedomEqLogic[] {
+    return eqs.map(eq => ({
+        id: eq.id,
+        name: eq.name,
+        eqType_name: eq.eqType_name,
+        isVisible: eq.isVisible,
+        isEnable: eq.isEnable,
+        object_id: eq.object_id,
+        cmds: (eq.cmds || []).map(c => ({
+            id: c.id,
+            name: c.name,
+            type: c.type,
+            subType: c.subType,
+            unite: c.unite,
+            generic_type: c.generic_type,
+            eqLogic_id: c.eqLogic_id,
+            logicalId: c.logicalId,
+            eqType: c.eqType,
+            order: c.order,
+            isHistorized: c.isHistorized,
+            isVisible: c.isVisible,
+            value: c.value,
+            collectDate: c.collectDate,
+            valueDate: c.valueDate,
+        } as JeedomCommand)),
+    }));
+}
+
+const hasValue = (v: unknown) => v !== undefined && v !== null && v !== '';
+
+/** Short non-cryptographic fingerprint (FNV-1a) so that a key change triggers a reload. */
+function fingerprint(value: string): string {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < value.length; i++) {
+        h ^= value.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(36);
+}
 
 export function useJeedomData(settings: AppSettings, isSettingsLoaded: boolean, widgets: WidgetConfig[], setNotification: (notification: {message: string, type: ToastType} | null) => void) {
   const [eqLogics, setEqLogics] = useState<JeedomEqLogic[]>(() => {
-    const saved = localStorage.getItem('jeedom_eqLogics');
-    return saved ? JSON.parse(saved) : [];
+    const saved = readJSON<JeedomEqLogic[]>(EQLOGICS_KEY, []);
+    return Array.isArray(saved) ? saved : [];
   });
   const [commands, setCommands] = useState<JeedomCommand[]>([]);
   const [scenarios, setScenarios] = useState<JeedomScenario[]>([]);
@@ -15,62 +78,96 @@ export function useJeedomData(settings: AppSettings, isSettingsLoaded: boolean, 
   const isFetchingRef = useRef(false);
   const consecutiveErrorsRef = useRef(0);
   const lastErrorTimeRef = useRef(0);
+  // Most recent value received for each command (WebSocket / polling)
+  const liveValuesRef = useRef<Map<string, string | number>>(new Map());
+  // Commands whose value was fetched at least once in this session
+  const fetchedIdsRef = useRef<Set<string>>(new Set());
+  const initialLoadDoneRef = useRef(false);
+  const lastBatteryAlertRef = useRef('');
   const BACKOFF_THRESHOLD = 3;       // erreurs avant backoff
   const BACKOFF_MS = 2 * 60_000;     // 2 minutes de silence après threshold
 
-  useEffect(() => { localStorage.setItem('jeedom_eqLogics', JSON.stringify(eqLogics)); }, [eqLogics]);
+  // Callbacks read the latest settings / widgets without being re-created on every change
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const widgetsRef = useRef(widgets);
+  widgetsRef.current = widgets;
+  const setNotificationRef = useRef(setNotification);
+  setNotificationRef.current = setNotification;
 
+  const effectiveKey = settings.apiKey || getSecretApiKey();
+  const hasCredentials = settings.useDemoMode || (!!settings.jeedomUrl && !!effectiveKey);
+
+  // Only what identifies the Jeedom connection: changing the theme, a widget or the polling
+  // interval must not reload the whole Jeedom structure.
+  const connectionKey = useMemo(() => [
+      settings.useDemoMode ? 'demo' : normalizeJeedomUrl(settings.jeedomUrl),
+      settings.useProxy ? 'proxy' : 'direct',
+      effectiveKey ? fingerprint(effectiveKey) : 'nokey',
+  ].join('|'), [settings.useDemoMode, settings.jeedomUrl, settings.useProxy, effectiveKey]);
+
+  useEffect(() => { writeJSON(EQLOGICS_KEY, toStoredEqLogics(eqLogics)); }, [eqLogics]);
+
+  const checkBatteryLevels = useCallback((eqs: JeedomEqLogic[]) => {
+      const lowBatteryDevices: string[] = [];
+      eqs.forEach(eq => {
+          (eq.cmds || []).forEach(cmd => {
+              const name = String(cmd.name || '').toLowerCase();
+              const isBatteryCmd = cmd.generic_type === 'BATTERY' || (name.includes('batterie') && cmd.unite === '%');
+              if (isBatteryCmd && hasValue(cmd.value)) {
+                  const level = parseFloat(String(cmd.value));
+                  if (!isNaN(level) && level < 20) {
+                      lowBatteryDevices.push(`${eq.name} (${level}%)`);
+                  }
+              }
+          });
+      });
+      // Only notify when the list changes (not on every structure reload)
+      const signature = lowBatteryDevices.join('|');
+      if (signature === lastBatteryAlertRef.current) return;
+      lastBatteryAlertRef.current = signature;
+      if (lowBatteryDevices.length > 0) {
+          const msg = lowBatteryDevices.length > 3
+            ? `${lowBatteryDevices.length} équipements ont une batterie faible (< 20%).`
+            : `Batterie faible: ${lowBatteryDevices.join(', ')}`;
+          setNotificationRef.current({ message: msg, type: 'warning' });
+      }
+  }, []);
+
+  // Rebuild the flat command list; keep live values when the structure has none
   useEffect(() => {
+    const live = liveValuesRef.current;
     const allCmds: JeedomCommand[] = [];
     eqLogics.forEach(eq => {
-      if (eq.cmds) allCmds.push(...eq.cmds);
+      (eq.cmds || []).forEach(cmd => {
+        const id = String(cmd.id);
+        if (!hasValue(cmd.value) && live.has(id)) allCmds.push({ ...cmd, value: live.get(id) });
+        else allCmds.push(cmd);
+      });
     });
     setCommands(allCmds);
     checkBatteryLevels(eqLogics);
-  }, [eqLogics]);
-
-  const checkBatteryLevels = (eqs: JeedomEqLogic[]) => {
-      const lowBatteryDevices: string[] = [];
-      eqs.forEach(eq => {
-          if (eq.cmds) {
-              eq.cmds.forEach(cmd => {
-                  const isBatteryCmd = cmd.generic_type === 'BATTERY' || 
-                                     (cmd.name.toLowerCase().includes('batterie') && cmd.unite === '%');
-                  if (isBatteryCmd && cmd.value !== undefined && cmd.value !== '') {
-                      const level = parseFloat(String(cmd.value));
-                      if (!isNaN(level) && level < 20) {
-                          lowBatteryDevices.push(`${eq.name} (${level}%)`);
-                      }
-                  }
-              });
-          }
-      });
-      if (lowBatteryDevices.length > 0) {
-          const msg = lowBatteryDevices.length > 3 
-            ? `${lowBatteryDevices.length} équipements ont une batterie faible (< 20%).` 
-            : `Batterie faible: ${lowBatteryDevices.join(', ')}`;
-          setNotification({ message: msg, type: 'warning' });
-      }
-  };
+  }, [eqLogics, checkBatteryLevels]);
 
   const updateCommandValues = useCallback((updates: Array<{id: string, value: string | number}>) => {
+      if (updates.length === 0) return;
+      updates.forEach(u => liveValuesRef.current.set(String(u.id), u.value));
       setCommands(prevCmds => {
-          const newCmds = [...prevCmds];
-          let hasChanges = false;
+          let newCmds: JeedomCommand[] | null = null;
+          const indexById = new Map(prevCmds.map((c, i) => [String(c.id), i]));
           updates.forEach(update => {
-              const index = newCmds.findIndex(c => String(c.id) === String(update.id));
-              if (index !== -1 && String(newCmds[index].value) !== String(update.value)) {
+              const index = indexById.get(String(update.id));
+              if (index !== undefined && String(prevCmds[index].value) !== String(update.value)) {
+                   if (!newCmds) newCmds = [...prevCmds];
                    newCmds[index] = { ...newCmds[index], value: update.value };
-                   hasChanges = true;
               }
           });
-          return hasChanges ? newCmds : prevCmds;
+          return newCmds ?? prevCmds;
       });
   }, []);
 
   const refreshWidgetValues = useCallback(async (widgetsToRefresh: WidgetConfig[]) => {
       if (widgetsToRefresh.length === 0) return;
-
       if (isFetchingRef.current) return;
 
       // Backoff : trop d'échecs consécutifs → pause de 2 minutes
@@ -83,70 +180,37 @@ export function useJeedomData(settings: AppSettings, isSettingsLoaded: boolean, 
           consecutiveErrorsRef.current = 0; // reset après expiration du backoff
       }
 
+      const uniqueIds = Array.from(new Set(widgetsToRefresh.flatMap(getWidgetCommandIds)));
+      if (uniqueIds.length === 0) return;
+
       isFetchingRef.current = true;
-
-      const idsToFetch = new Set<string>();
-      widgetsToRefresh.forEach(w => {
-          if (w.type === 'info') {
-              if (w.infoId) idsToFetch.add(w.infoId);
-              if (w.commandId) idsToFetch.add(w.commandId);
-          }
-          else if (w.type === 'toggle' && w.infoId) idsToFetch.add(w.infoId);
-          else if (w.type === 'action' && w.infoId) idsToFetch.add(w.infoId);
-          else if (w.type === 'thermostat') {
-              if (w.currentTempCmdId) idsToFetch.add(w.currentTempCmdId);
-              if (w.setpointCmdId) idsToFetch.add(w.setpointCmdId);
-              if (w.stateCmdId) idsToFetch.add(w.stateCmdId);
-              if (w.modeInfoCmdId) idsToFetch.add(w.modeInfoCmdId);
-          }
-          else if (w.type === 'slider') {
-              if (w.sliderInfoId) idsToFetch.add(w.sliderInfoId);
-          }
-          else if (w.type === 'weather') {
-              if (w.tempCmdId) idsToFetch.add(w.tempCmdId);
-              if (w.conditionCmdId) idsToFetch.add(w.conditionCmdId);
-              if (w.minCmdId) idsToFetch.add(w.minCmdId);
-              if (w.maxCmdId) idsToFetch.add(w.maxCmdId);
-          }
-          else if (w.type === 'shutter') {
-              if (w.shutterPositionInfoId) idsToFetch.add(w.shutterPositionInfoId);
-          }
-          else if (w.type === 'alarm') {
-              if (w.alarmStateId) idsToFetch.add(w.alarmStateId);
-          }
-          if (w.displayInfoId) idsToFetch.add(w.displayInfoId);
-      });
-
-      const uniqueIds = Array.from(idsToFetch);
-      if (uniqueIds.length > 0) {
-          try {
-              const updates = await fetchSpecificCommandValues(settings, uniqueIds);
-              if (updates.length === 0) {
-                  // Toutes les requêtes ont échoué
-                  consecutiveErrorsRef.current++;
-                  lastErrorTimeRef.current = Date.now();
-                  console.warn(`[Refresh] Échec total (${consecutiveErrorsRef.current}/${BACKOFF_THRESHOLD})`);
-              } else {
-                  consecutiveErrorsRef.current = 0;
-                  updateCommandValues(updates);
-              }
-          } catch (e) {
+      try {
+          const updates = await fetchSpecificCommandValues(settingsRef.current, uniqueIds);
+          if (updates.length === 0) {
+              // Toutes les requêtes ont échoué
               consecutiveErrorsRef.current++;
               lastErrorTimeRef.current = Date.now();
-              console.error("Error refreshing widget values", e);
-          } finally {
-              isFetchingRef.current = false;
+              console.warn(`[Refresh] Échec total (${consecutiveErrorsRef.current}/${BACKOFF_THRESHOLD})`);
+          } else {
+              consecutiveErrorsRef.current = 0;
+              updates.forEach(u => fetchedIdsRef.current.add(String(u.id)));
+              updateCommandValues(updates);
           }
-      } else {
+      } catch (e) {
+          consecutiveErrorsRef.current++;
+          lastErrorTimeRef.current = Date.now();
+          console.error("Error refreshing widget values", e);
+      } finally {
           isFetchingRef.current = false;
       }
-  }, [settings, updateCommandValues]);
+  }, [updateCommandValues]);
 
   const loadAvailableData = useCallback(async () => {
-      if (!settings.jeedomUrl || !settings.apiKey) return;
+      const current = settingsRef.current;
+      if (!current.useDemoMode && (!current.jeedomUrl || (!current.apiKey && !getSecretApiKey()))) return;
       setIsLoading(true);
       try {
-          const eqs = await fetchJeedomFullData(settings);
+          const eqs = await fetchJeedomFullData(current);
           if (eqs.length > 0) {
               setEqLogics(eqs);
           }
@@ -155,47 +219,65 @@ export function useJeedomData(settings: AppSettings, isSettingsLoaded: boolean, 
       } finally {
           setIsLoading(false);
       }
-  }, [settings]);
+  }, []);
 
-  const initialLoad = useCallback(async () => {
-    if (!isSettingsLoaded) return;
-    if (!settings.useDemoMode && (!settings.jeedomUrl || !settings.apiKey)) return;
-
-    setIsLoading(true);
-    setNotification(null);
-    try {
-      // Requête 1 : scénarios
-      const scenes = await fetchJeedomScenarios(settings);
-      setScenarios(scenes);
-
-      // Requête 2 : structure complète + valeurs cachées Jeedom
-      await loadAvailableData();
-
-      // Requête 3 (chunked, max 3 simultanées) : valeurs live des widgets du dashboard courant
-      // Nécessaire car jeeObject::full peut retourner des valeurs null pour certains plugins.
-      // Sautée si le WebSocket est déjà connecté et prend en charge les mises à jour.
-      if (!jeedomWs.isConnected() && widgets.length > 0) {
-          await refreshWidgetValues(widgets);
-      }
-
-      if (!settings.useDemoMode && scenes.length === 0 && widgets.length === 0) {
-          setNotification({
-              message: 'Bienvenue ! Commencez par créer un widget ou vérifiez votre connexion.',
-              type: 'success'
-          });
-      }
-    } catch (err: any) {
-      setNotification({ message: err.message || 'Erreur de connexion', type: 'error' });
-    } finally {
-      setIsLoading(false);
-    }
-  }, [settings, isSettingsLoaded, widgets, loadAvailableData, refreshWidgetValues]);
-
+  // Full load: only when the Jeedom connection itself changes
   useEffect(() => {
-    if (isSettingsLoaded) {
-        initialLoad();
-    }
-  }, [initialLoad, isSettingsLoaded]);
+    if (!isSettingsLoaded || !hasCredentials) return;
+    let cancelled = false;
+
+    const initialLoad = async () => {
+      setIsLoading(true);
+      setNotificationRef.current(null);
+      liveValuesRef.current.clear();
+      fetchedIdsRef.current.clear();
+      try {
+        // Requête 1 : scénarios
+        const scenes = await fetchJeedomScenarios(settingsRef.current);
+        if (cancelled) return;
+        setScenarios(scenes);
+
+        // Requête 2 : structure complète + valeurs cachées Jeedom
+        await loadAvailableData();
+        if (cancelled) return;
+
+        // Requête 3 : valeurs live des widgets (jeeObject::full peut renvoyer des valeurs
+        // nulles pour certains plugins). Sautée si le WebSocket gère déjà les mises à jour.
+        const currentWidgets = widgetsRef.current;
+        if (!jeedomWs.isConnected() && currentWidgets.length > 0) {
+            await refreshWidgetValues(currentWidgets);
+        }
+
+        if (!settingsRef.current.useDemoMode && scenes.length === 0 && currentWidgets.length === 0) {
+            setNotificationRef.current({
+                message: 'Bienvenue ! Commencez par créer un widget ou vérifiez votre connexion.',
+                type: 'success'
+            });
+        }
+      } catch (err: any) {
+        if (!cancelled) setNotificationRef.current({ message: err.message || 'Erreur de connexion', type: 'error' });
+      } finally {
+        initialLoadDoneRef.current = true;
+        if (!cancelled) setIsLoading(false);
+      }
+    };
+
+    initialLoadDoneRef.current = false;
+    initialLoad();
+    return () => { cancelled = true; };
+  }, [isSettingsLoaded, hasCredentials, connectionKey, loadAvailableData, refreshWidgetValues]);
+
+  // A widget was added or edited: fetch only the commands we have never read yet
+  useEffect(() => {
+    if (!isSettingsLoaded || !hasCredentials || !initialLoadDoneRef.current) return;
+    const missing = Array.from(new Set(widgets.flatMap(getWidgetCommandIds)))
+        .filter(id => !fetchedIdsRef.current.has(id));
+    if (missing.length === 0) return;
+    missing.forEach(id => fetchedIdsRef.current.add(id));
+    fetchSpecificCommandValues(settingsRef.current, missing)
+        .then(updateCommandValues)
+        .catch(() => missing.forEach(id => fetchedIdsRef.current.delete(id)));
+  }, [widgets, isSettingsLoaded, hasCredentials, updateCommandValues]);
 
   return { eqLogics, commands, scenarios, isLoading, loadAvailableData, refreshWidgetValues, updateCommandValues, setCommands };
 }

@@ -1,29 +1,42 @@
-name: Build & Push Docker Image
+name: Build, Push & Release
 
 on:
   push:
     branches: [main]
 
+# Never run two publications of main at the same time
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+
 env:
-  REGISTRY: ghcr.io
   IMAGE_NAME: ghcr.io/nicolas62/easydash-app
 
 jobs:
+  verify:
+    # Typecheck, tests, build and audit must pass before anything is published
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build-and-push:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    outputs:
+      version: ${{ steps.version.outputs.value }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Read version
         id: version
@@ -32,19 +45,69 @@ jobs:
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A published version tag is immutable: only "latest" and the commit SHA move
+      # when main is pushed without a version bump.
+      - name: Compute image tags
+        id: tags
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          TAGS="${IMAGE_NAME}:latest
+          ${IMAGE_NAME}:${GITHUB_SHA}"
+          if docker buildx imagetools inspect "${IMAGE_NAME}:v${VERSION}" > /dev/null 2>&1; then
+            echo "::notice::v${VERSION} est déjà publiée : le tag de version n'est pas modifié."
+          else
+            TAGS="${TAGS}
+          ${IMAGE_NAME}:v${VERSION}"
+          fi
+          {
+            echo "list<<EOF"
+            echo "${TAGS}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: true
-          tags: |
-            ghcr.io/nicolas62/easydash-app:latest
-            ghcr.io/nicolas62/easydash-app:v${{ steps.version.outputs.value }}
-            ghcr.io/nicolas62/easydash-app:${{ github.sha }}
+          tags: ${{ steps.tags.outputs.list }}
+
+  release:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2  # needed to compare with previous commit
+
+      - name: Check if tag already exists
+        id: tag_check
+        env:
+          VERSION: ${{ needs.build-and-push.outputs.version }}
+        run: |
+          if git ls-remote --tags origin "refs/tags/v${VERSION}" | grep -q .; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create release
+        if: steps.tag_check.outputs.exists == 'false'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: v${{ needs.build-and-push.outputs.version }}
+          name: EasyDash v${{ needs.build-and-push.outputs.version }}
+          generate_release_notes: true
+          make_latest: true

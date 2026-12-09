@@ -20,6 +20,7 @@ import {
     Star,
     Layers,
   } from 'lucide-react';
+import { generateId } from '../utils/id';
 
 export function useUI(loadAvailableData: () => void, dashboards: Dashboard[], activeDashboardId: string, setActiveDashboardId: (id: string) => void, setDashboards: Dispatch<SetStateAction<Dashboard[]>>) {
   const [activeFilter, setActiveFilter] = useState<WidgetCategory>('all');
@@ -46,7 +47,7 @@ export function useUI(loadAvailableData: () => void, dashboards: Dashboard[], ac
         setActiveDashboardId(otherDash.id);
       } else {
         const newDash: Dashboard = {
-          id: crypto.randomUUID(),
+          id: generateId(),
           name: 'Mon Espace',
           icon: 'layout-grid'
         };

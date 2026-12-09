@@ -3,8 +3,10 @@ import { WidgetConfig, JeedomEqLogic, JeedomCommand, JeedomScenario, AppSettings
 import { COLORS, CATEGORIES } from '../constants';
 import IconSelector from './IconSelector';
 import { fetchJeedomScenarios } from '../services/jeedomService';
-import { X, Check, Plus, Trash2, ChevronDown, Search, Command, Layers, RotateCw, Star, Workflow, RefreshCw, ShieldAlert } from 'lucide-react';
+import { X, Check, Plus, Trash2, ChevronDown, Search, Command, Layers, RotateCw, Star, Workflow, RefreshCw, ShieldAlert, Megaphone } from 'lucide-react';
 import { hashPin } from '../utils/crypto';
+import { generateId } from '../utils/id';
+import { changerCommandeDestinataire, destinatairesValides, equipementsAvecCommandesMessage } from '../utils/annonce';
 
 interface WidgetEditorModalProps {
     isOpen: boolean;
@@ -159,6 +161,17 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
     const [isLoadingScenarios, setIsLoadingScenarios] = useState(false);
     const [scenarioError, setScenarioError] = useState<string | null>(null);
     const [alarmCodeInput, setAlarmCodeInput] = useState('');
+    const [alarmCodeError, setAlarmCodeError] = useState<string | null>(null);
+    const [messageError, setMessageError] = useState<string | null>(null);
+    const messageErrorRef = useRef<HTMLParagraphElement>(null);
+
+    // Commandes proposées au widget Message : actions de sous-type message, Annonces Cast en premier
+    const messageEqLogics = useMemo(() => equipementsAvecCommandesMessage(availableEqLogics), [availableEqLogics]);
+
+    // The « Valider » button is outside the scrolling form: bring the error into view
+    useEffect(() => {
+        if (messageError) messageErrorRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }, [messageError]);
 
     // Sync with props but allow local override
     useEffect(() => {
@@ -209,7 +222,9 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
     }, [isOpen, settings, widget.type]);
 
     useEffect(() => {
-        setAlarmCodeInput(''); // Reset plain-text code input on each open
+        setAlarmCodeInput('');
+        setAlarmCodeError(null); // Reset plain-text code input on each open
+        setMessageError(null);
     }, [isOpen]);
 
     useEffect(() => {
@@ -236,7 +251,7 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
             });
         } else {
             setWidget({
-                id: crypto.randomUUID(),
+                id: generateId(),
                 dashboardId: dashboardId,
                 name: '',
                 type: 'info',
@@ -261,10 +276,30 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
 
         // Alarm: hash the PIN before saving — never store the plain-text code
         if (finalWidget.type === 'alarm') {
-            if (alarmCodeInput.trim()) {
-                finalWidget.alarmCodeHash = await hashPin(alarmCodeInput.trim());
+            const trimmedCode = alarmCodeInput.trim();
+            if (trimmedCode) {
+                if (trimmedCode.length < 6) {
+                    setAlarmCodeError('Le code de désactivation doit contenir au moins 6 caractères.');
+                    return;
+                }
+                finalWidget.alarmCodeHash = await hashPin(trimmedCode);
             }
             // If alarmCodeInput is empty and a hash already exists, keep it (editing without changing the code)
+        }
+
+        // Message: at least one target command; empty rows and duplicates are dropped
+        if (finalWidget.type === 'message') {
+            const targets = destinatairesValides(finalWidget.messageTargets);
+            if (targets.length === 0) {
+                setMessageError('Choisissez au moins une commande destinataire.');
+                return;
+            }
+            const volume = finalWidget.messageVolume;
+            if (volume !== undefined && !(Number.isInteger(volume) && volume >= 0 && volume <= 100)) {
+                setMessageError('Le volume doit être un nombre entier de 0 à 100, ou vide.');
+                return;
+            }
+            finalWidget.messageTargets = targets;
         }
 
         // Sync commandId with first command of first step for consistency
@@ -362,6 +397,44 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
         setWidget(prev => ({ ...prev, additionalCommandIds: newIds }));
     };
 
+    // --- MESSAGE TARGET HANDLERS ---
+    const handleTypeChange = (type: WidgetConfig['type']) => {
+        setWidget(prev => {
+            const next: WidgetConfig = { ...prev, type };
+            if (type === 'message') {
+                if (prev.icon === 'activity') next.icon = 'sound';
+                if (prev.size === 'small') next.size = 'medium';
+                if (!prev.messageTargets?.length) next.messageTargets = [{ cmdId: '', label: '' }];
+            }
+            return next;
+        });
+    };
+
+    const handleAddMessageTarget = () => {
+        setWidget(prev => ({ ...prev, messageTargets: [...(prev.messageTargets || []), { cmdId: '', label: '' }] }));
+    };
+
+    const handleRemoveMessageTarget = (index: number) => {
+        setWidget(prev => ({ ...prev, messageTargets: (prev.messageTargets || []).filter((_, i) => i !== index) }));
+    };
+
+    const handleUpdateMessageTarget = (index: number, cmdId: string) => {
+        setMessageError(null);
+        setWidget(prev => {
+            const targets = [...(prev.messageTargets || [])];
+            targets[index] = changerCommandeDestinataire(availableEqLogics, targets[index], cmdId);
+            return { ...prev, messageTargets: targets };
+        });
+    };
+
+    const handleUpdateMessageTargetLabel = (index: number, label: string) => {
+        setWidget(prev => {
+            const targets = [...(prev.messageTargets || [])];
+            targets[index] = { ...targets[index], label };
+            return { ...prev, messageTargets: targets };
+        });
+    };
+
     return (
         <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4 bg-dark-bg/60 backdrop-blur-sm">
             <div className="bg-dark-surface w-full sm:max-w-lg sm:rounded-2xl rounded-t-2xl shadow-2xl border border-border flex flex-col max-h-[95vh] animate-in slide-in-from-bottom duration-300">
@@ -429,7 +502,7 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
                             <label className="block text-sm font-medium text-content-secondary mb-1">Type</label>
                             <select
                                 value={widget.type}
-                                onChange={e => setWidget({ ...widget, type: e.target.value as any })}
+                                onChange={e => handleTypeChange(e.target.value as WidgetConfig['type'])}
                                 className="w-full bg-input-bg border border-border text-content-primary rounded-lg p-3 outline-none"
                             >
                                 <option value="info">Information</option>
@@ -444,6 +517,7 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
                                 <option value="alarm">Alarme</option>
                                 <option value="shutter">Volet / Portail</option>
                                 <option value="variable">Variable de scénario</option>
+                                <option value="message">Envoi de message</option>
                             </select>
                         </div>
                         <div>
@@ -593,10 +667,10 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
                                                 value={widget.streamUrl || ''}
                                                 onChange={e => setWidget({ ...widget, streamUrl: e.target.value })}
                                                 className="w-full bg-input-bg border border-border text-content-primary rounded-lg p-3 focus:ring-2 focus:ring-jeedom-500 outline-none"
-                                                placeholder="http://jeedom/plugins/camera/..."
+                                                placeholder="/plugins/camera/core/php/snapshot.php?id=1"
                                             />
                                             <p className="text-[10px] text-content-secondary mt-1">
-                                                L'URL doit être accessible depuis le navigateur. Si snapshot, activez le rafraîchissement.
+                                                Une URL commençant par « / » est résolue avec l'URL Jeedom de chaque appareil (local ou externe). La clé API n'est ajoutée que pour les URL servies par Jeedom. Si snapshot, activez le rafraîchissement.
                                             </p>
                                         </div>
                                         <div>
@@ -855,7 +929,7 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
                                         <div className="flex items-center gap-2 p-3 bg-red-500/10 border border-red-500/20 rounded-lg">
                                             <ShieldAlert size={16} className="text-red-400 shrink-0" />
                                             <p className="text-xs text-red-300">
-                                                Le widget devient rouge lorsque l'alarme est armée. Le code de désactivation est stocké chiffré (SHA-256) — jamais en clair.
+                                                Le widget devient rouge lorsque l'alarme est armée. Le code de désactivation est haché (PBKDF2-SHA-256 salé) — jamais stocké en clair. C'est un verrou d'interface : il ne remplace pas la sécurité de votre alarme côté Jeedom.
                                             </p>
                                         </div>
 
@@ -931,13 +1005,16 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
                                                 type="password"
                                                 inputMode="numeric"
                                                 value={alarmCodeInput}
-                                                onChange={e => setAlarmCodeInput(e.target.value)}
-                                                placeholder={widget.alarmCodeHash ? '••••••  (inchangé)' : 'Saisir un code...'}
+                                                onChange={e => { setAlarmCodeInput(e.target.value); setAlarmCodeError(null); }}
+                                                placeholder={widget.alarmCodeHash ? '••••••  (inchangé)' : 'Min. 6 caractères...'}
                                                 className="w-full bg-input-bg border border-border text-content-primary rounded-lg p-3 focus:ring-2 focus:ring-jeedom-500 outline-none"
                                                 autoComplete="new-password"
                                             />
+                                            {alarmCodeError && (
+                                                <p className="text-xs text-red-400 mt-1">{alarmCodeError}</p>
+                                            )}
                                             <p className="text-[10px] text-content-secondary mt-1">
-                                                Ce code sera demandé pour désactiver l'alarme. Stocké en SHA-256, jamais visible en clair.
+                                                Ce code (min. 6 caractères) sera demandé pour désactiver l'alarme. Haché via PBKDF2-SHA-256, jamais visible en clair.
                                             </p>
                                         </div>
                                     </div>
@@ -1349,6 +1426,118 @@ const WidgetEditorModal: React.FC<WidgetEditorModalProps> = ({ isOpen, onClose, 
                                                 <option value={300}>5 minutes</option>
                                                 <option value={600}>10 minutes</option>
                                             </select>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {/* CONFIGURATION ENVOI DE MESSAGE (« Dire » d'Annonces Cast ou autre commande message) */}
+                                {widget.type === 'message' && (
+                                    <div className="mt-4 space-y-4">
+                                        <div className="flex items-start gap-2 p-3 bg-jeedom-500/10 border border-jeedom-500/20 rounded-lg">
+                                            <Megaphone size={16} className="text-jeedom-500 shrink-0 mt-0.5" />
+                                            <p className="text-xs text-content-secondary">
+                                                Le texte écrit sur le widget est envoyé à une commande action de sous-type message. Avec la commande « Dire » d'un équipement Annonces Cast, l'enceinte prononce le message.
+                                                Pendant les heures calmes, Annonces Cast baisse le volume ou se tait selon son réglage, sauf pour un message urgent.
+                                            </p>
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-sm font-medium text-content-secondary mb-1">
+                                                Destinataires <span className="text-red-400">*</span>
+                                            </label>
+                                            <p className="text-xs text-content-secondary mb-2">
+                                                Une commande par destinataire. S'il y en a plusieurs, des pastilles permettent de choisir sur le widget ; le premier est choisi par défaut.
+                                            </p>
+                                            {hasAvailableData && messageEqLogics.length === 0 && (
+                                                <div className="mb-2 p-2 bg-orange-500/10 border border-orange-500/20 rounded text-xs text-orange-300">
+                                                    Aucune commande message trouvée. L'équipement (par exemple Annonces Cast) doit être actif, visible et rattaché à un objet visible dans Jeedom ; actualisez ensuite les données d'EasyDash.
+                                                </div>
+                                            )}
+                                            <div className="space-y-3">
+                                                {(widget.messageTargets || []).map((target, index) => (
+                                                    <div key={index} className="bg-dark-card/50 p-3 rounded-lg border border-border/50 space-y-2">
+                                                        <div className="flex gap-2 items-center">
+                                                            <div className="flex-1 min-w-0">
+                                                                <CommandSelector
+                                                                    value={target.cmdId || undefined}
+                                                                    onChange={(val) => handleUpdateMessageTarget(index, val)}
+                                                                    availableEqLogics={messageEqLogics}
+                                                                    filterType="action"
+                                                                    placeholder="Commande « Dire »…"
+                                                                    disabled={!hasAvailableData}
+                                                                />
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleRemoveMessageTarget(index)}
+                                                                className="p-2 text-red-400 hover:bg-red-500/10 rounded-lg transition-colors"
+                                                                title="Retirer ce destinataire"
+                                                                aria-label="Retirer ce destinataire"
+                                                            >
+                                                                <Trash2 size={16} />
+                                                            </button>
+                                                        </div>
+                                                        <input
+                                                            type="text"
+                                                            value={target.label}
+                                                            onChange={e => handleUpdateMessageTargetLabel(index, e.target.value)}
+                                                            placeholder="Nom affiché sur le widget (ex : Louis)"
+                                                            maxLength={30}
+                                                            className="w-full bg-input-bg border border-border text-content-primary rounded-lg p-2 text-sm outline-none focus:ring-1 focus:ring-jeedom-500"
+                                                        />
+                                                    </div>
+                                                ))}
+                                                <button
+                                                    type="button"
+                                                    onClick={handleAddMessageTarget}
+                                                    className="flex items-center gap-1 text-xs text-jeedom-500 hover:text-jeedom-400 transition-colors"
+                                                >
+                                                    <Plus size={12} /> Ajouter un destinataire
+                                                </button>
+                                            </div>
+                                            {messageError && (
+                                                <p ref={messageErrorRef} role="alert" className="text-xs text-red-400 mt-2">{messageError}</p>
+                                            )}
+                                        </div>
+
+                                        <div className="flex items-center justify-between">
+                                            <div>
+                                                <span className="text-sm font-medium text-content-secondary">Bouton « Urgent »</span>
+                                                <p className="text-xs text-content-secondary">Un message urgent passe outre les heures calmes d'Annonces Cast</p>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                aria-pressed={widget.messageAllowUrgent !== false}
+                                                onClick={() => setWidget({ ...widget, messageAllowUrgent: widget.messageAllowUrgent === false })}
+                                                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${widget.messageAllowUrgent !== false ? 'bg-jeedom-500' : 'bg-border'}`}
+                                            >
+                                                <span className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${widget.messageAllowUrgent !== false ? 'translate-x-6' : 'translate-x-1'}`} />
+                                            </button>
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-sm font-medium text-content-secondary mb-1">
+                                                Volume des messages
+                                                <span className="ml-2 text-[10px] font-normal opacity-70">— Optionnel, 0 à 100</span>
+                                            </label>
+                                            <input
+                                                type="number"
+                                                min={0}
+                                                max={100}
+                                                step={1}
+                                                inputMode="numeric"
+                                                value={widget.messageVolume ?? ''}
+                                                onChange={e => {
+                                                    setMessageError(null);
+                                                    const raw = e.target.value.trim();
+                                                    setWidget({ ...widget, messageVolume: raw === '' || !Number.isFinite(Number(raw)) ? undefined : Number(raw) });
+                                                }}
+                                                placeholder="Volume habituel de l'enceinte"
+                                                className="w-full bg-input-bg border border-border text-content-primary rounded-lg p-3 focus:ring-2 focus:ring-jeedom-500 outline-none"
+                                            />
+                                            <p className="text-[10px] text-content-secondary mt-1">
+                                                Pour Annonces Cast uniquement. Vide : volume réglé dans le plugin. Les heures calmes s'appliquent quand même, sauf message urgent.
+                                            </p>
                                         </div>
                                     </div>
                                 )}

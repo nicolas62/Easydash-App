@@ -2,6 +2,9 @@
 import { cleanupOutdatedCaches, precacheAndRoute, createHandlerBoundToURL } from 'workbox-precaching';
 import { registerRoute, NavigationRoute } from 'workbox-routing';
 import { NetworkOnly, StaleWhileRevalidate } from 'workbox-strategies';
+import { ExpirationPlugin } from 'workbox-expiration';
+import { CacheableResponsePlugin } from 'workbox-cacheable-response';
+import { isNetworkOnly, isCacheableStaticAsset, NAVIGATION_DENYLIST } from './swRoutes';
 
 declare const self: ServiceWorkerGlobalScope;
 
@@ -10,7 +13,8 @@ declare const self: ServiceWorkerGlobalScope;
 precacheAndRoute((self as any).__WB_MANIFEST || []);
 cleanupOutdatedCaches();
 
-// Activate immediately — take control of all clients
+// Activate immediately — take control of all clients. The page reloads itself only when
+// the user is not editing (see index.tsx / App.tsx).
 self.addEventListener('install', () => (self as any).skipWaiting());
 self.addEventListener('activate', (event: ExtendableEvent) => {
     event.waitUntil((self as any).clients.claim());
@@ -20,27 +24,26 @@ self.addEventListener('activate', (event: ExtendableEvent) => {
 
 // POST requests and Jeedom API calls → always network
 registerRoute(
-    ({ request, url }: { request: Request; url: URL }) =>
-        request.method === 'POST' ||
-        url.pathname.startsWith('/core/api') ||
-        url.pathname.includes('jeeApi'),
+    ({ request, url }: { request: Request; url: URL }) => isNetworkOnly(request, url),
     new NetworkOnly()
 );
 
-// Static assets → stale-while-revalidate
+// Static assets of EasyDash itself → stale-while-revalidate, bounded (rules: swRoutes.ts)
 registerRoute(
-    ({ request }: { request: Request }) =>
-        request.destination === 'script' ||
-        request.destination === 'style' ||
-        request.destination === 'image' ||
-        request.destination === 'font',
-    new StaleWhileRevalidate()
+    ({ request, url }: { request: Request; url: URL }) => isCacheableStaticAsset(request, url, self.location.origin),
+    new StaleWhileRevalidate({
+        cacheName: 'easydash-static',
+        plugins: [
+            new CacheableResponsePlugin({ statuses: [200] }),
+            new ExpirationPlugin({ maxEntries: 80, maxAgeSeconds: 30 * 24 * 3600, purgeOnQuotaError: true }),
+        ],
+    })
 );
 
 // SPA navigation fallback → serve /index.html from cache
 const navigationHandler = createHandlerBoundToURL('/index.html');
 const navigationRoute = new NavigationRoute(navigationHandler, {
-    denylist: [/^\/core\/api/, /^\/core\/jeeApi\.php/, /^\/api\//],
+    denylist: NAVIGATION_DENYLIST,
 });
 registerRoute(navigationRoute);
 
@@ -58,15 +61,15 @@ self.addEventListener('push', (event: PushEvent) => {
 
     const options: NotificationOptions = {
         body: data.body,
-        icon: data.icon || '/logo.png',
-        badge: '/logo.png',
+        icon: data.icon || '/pwa-192.png',
+        badge: '/badge-96.png',
         tag: `easydash-${Date.now()}`,
         data: { severity: data.severity },
         requireInteraction: data.severity === 'critical',
     };
 
     event.waitUntil(
-        self.registration.showNotification(data.title, options)
+        self.registration.showNotification(data.title || 'EasyDash', options)
     );
 });
 

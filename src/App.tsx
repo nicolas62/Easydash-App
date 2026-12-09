@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { RefreshCw } from 'lucide-react';
 
@@ -15,6 +15,9 @@ import { useNotifications } from './hooks/useNotifications';
 import { useAlertRules } from './hooks/useAlertRules';
 import { useAlerts } from './hooks/useAlerts';
 import { jeedomWs } from './services/jeedomWs';
+import { hasSecretApiKey } from './services/cryptoService';
+import { syncSubscription } from './services/pushService';
+import { lazyWithReload } from './utils/lazyWithReload';
 
 import Header from './components/layout/Header';
 import Sidebar from './components/layout/Sidebar';
@@ -27,7 +30,7 @@ import PrivacyPolicyPage from './components/PrivacyPolicyPage';
 import LegalPage from './components/LegalPage';
 import CookieBanner from './components/CookieBanner';
 
-const SettingsModal = lazy(() => import('./components/SettingsModal'));
+const SettingsModal = lazyWithReload(() => import('./components/SettingsModal'));
 import RouteTracker from './components/RouteTracker';
 import Toast from './components/Toast';
 import SEO from './components/SEO';
@@ -122,11 +125,30 @@ const App: React.FC = () => {
     window.addEventListener('easydash:alert', handler);
     return () => window.removeEventListener('easydash:alert', handler);
   }, [setNotification]);
+  // Ré-enregistre l'abonnement push de cet appareil (migration vers les foyers, serveur réinitialisé…)
+  const hasApiKey = !!(settings.apiKey || hasSecretApiKey());
+  useEffect(() => {
+    if (isSettingsLoaded && hasApiKey && !effectiveSettings.useDemoMode) void syncSubscription();
+  }, [isSettingsLoaded, hasApiKey, effectiveSettings.useDemoMode]);
   // ──────────────────────────────────────────────────────────────────────────
 
-  // Rafraîchit les valeurs au changement de dashboard uniquement si le WS ne gère pas les updates
+  // Mise à jour de l'application (nouveau service worker) : rechargement seulement quand
+  // l'utilisateur n'est pas en train d'éditer, pour ne jamais perdre une saisie.
+  const [isUpdateReady, setIsUpdateReady] = useState(false);
   useEffect(() => {
-    if (!isSettingsLoaded || jeedomWs.isConnected()) return;
+    const onUpdate = () => setIsUpdateReady(true);
+    window.addEventListener('easydash:update-ready', onUpdate);
+    return () => window.removeEventListener('easydash:update-ready', onUpdate);
+  }, []);
+
+  // Rafraîchit les valeurs au changement de dashboard uniquement si le WS ne gère pas les updates
+  // (pas au démarrage : le chargement initial lit déjà toutes les valeurs)
+  const prevDashboardIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isSettingsLoaded) return;
+    const previous = prevDashboardIdRef.current;
+    prevDashboardIdRef.current = activeDashboardId;
+    if (previous === null || previous === activeDashboardId || jeedomWs.isConnected()) return;
     const currentWidgets = widgets.filter(w => {
       if (activeDashboardId === 'default') return w.isFavorite;
       return w.dashboardId === activeDashboardId;
@@ -150,6 +172,13 @@ const App: React.FC = () => {
   }), [widgets, activeDashboardId]);
 
   const activeDashboard = useMemo(() => dashboards.find(d => d.id === activeDashboardId), [dashboards, activeDashboardId]);
+
+  const isBusyEditing = isEditMode || isSettingsOpen || isWidgetEditorOpen || isDashboardModalOpen || isScenarioModalOpen || isScenarioDetailsOpen || !!pendingAdminAction;
+  useEffect(() => {
+    if (!isUpdateReady || isBusyEditing) return;
+    const timer = setTimeout(() => window.location.reload(), 1500);
+    return () => clearTimeout(timer);
+  }, [isUpdateReady, isBusyEditing]);
   const widgetToDelete = useMemo(() => widgets.find(w => w.id === deleteWidgetId), [widgets, deleteWidgetId]);
   const dashboardToDelete = useMemo(() => dashboards.find(d => d.id === deleteDashboardId), [dashboards, deleteDashboardId]);
 
@@ -169,6 +198,7 @@ const App: React.FC = () => {
       <>
         <RouteTracker />
         <LegalPage />
+        <CookieBanner />
       </>
     );
   }
@@ -182,21 +212,30 @@ const App: React.FC = () => {
     );
   }
 
-  const isConfigured = effectiveSettings.useDemoMode || !!(effectiveSettings.jeedomUrl && effectiveSettings.apiKey);
+  const isConfigured = effectiveSettings.useDemoMode || !!(effectiveSettings.jeedomUrl && (effectiveSettings.apiKey || hasSecretApiKey()));
 
   if (!isConfigured) {
     return (
       <>
         <CookieBanner />
         <LandingPage onConnect={() => setIsSettingsOpen(true)} />
-        <Suspense fallback={null}>
-          <SettingsModal
-            isOpen={isSettingsOpen}
-            onClose={() => setIsSettingsOpen(false)}
-            settings={settings}
-            onSave={setSettings}
+        {notification && (
+          <Toast
+            message={notification.message}
+            type={notification.type}
+            onClose={() => setNotification(null)}
           />
-        </Suspense>
+        )}
+        {isSettingsOpen && (
+          <Suspense fallback={null}>
+            <SettingsModal
+              isOpen={isSettingsOpen}
+              onClose={() => setIsSettingsOpen(false)}
+              settings={settings}
+              onSave={setSettings}
+            />
+          </Suspense>
+        )}
       </>
     );
   }
@@ -305,9 +344,18 @@ const App: React.FC = () => {
         widgets={widgets}
         commands={commands}
         alertHistoryRefreshKey={alertHistoryRefreshKey}
-        onImportConfig={(data, mode) => {
+        onImportConfig={(data, mode, options) => {
           importDashboards(data, mode);
-          importSettings(data);
+          if (mode === 'replace') {
+            const result = importSettings(data, options);
+            if (result.apiKeyCleared) {
+              setNotification({
+                message: "Configuration importée. Saisissez la clé API de ce Jeedom dans les paramètres.",
+                type: 'warning',
+              });
+              return; // keep the settings open so that the key can be entered
+            }
+          }
           setIsSettingsOpen(false);
         }}
         isWidgetEditorOpen={isWidgetEditorOpen}

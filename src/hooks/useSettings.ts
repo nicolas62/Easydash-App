@@ -1,28 +1,63 @@
 import { useState, useEffect, useRef } from 'react';
 import { AppSettings } from '../types';
 import { DEFAULT_SETTINGS } from '../constants';
-import { encryptData, decryptData, setSecretApiKey, clearSecretApiKey } from '../services/cryptoService';
+import {
+  encryptData,
+  decryptData,
+  setSecretApiKey,
+  getSecretApiKey,
+  clearSecretApiKey,
+  setSecretImgbbKey,
+  getSecretImgbbKey,
+  clearSecretImgbbKey,
+  resetMasterKeyCache,
+  needsReencryption,
+} from '../services/cryptoService';
+import { readJSON, writeJSON, clearAppStorage } from '../utils/storage';
+import { unsubscribeCurrentDevice } from '../services/pushService';
+import { normalizeJeedomUrl } from '../utils/jeedomUrl';
+
+export { normalizeJeedomUrl };
+
+const SETTINGS_KEY = 'jeedom_settings';
+
+export interface ImportSettingsOptions {
+  /** Keep the API key currently in memory even though the imported Jeedom URL differs. */
+  keepApiKey?: boolean;
+}
+
+export interface ImportSettingsResult {
+  applied: boolean;
+  /** The current API key was dropped because the imported URL points to another Jeedom. */
+  apiKeyCleared: boolean;
+}
 
 export function useSettings() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [isSettingsLoaded, setIsSettingsLoaded] = useState(false);
-  // Track the last plaintext apiKey we encrypted to avoid re-encrypting on unrelated changes
+  // Track the last plaintext keys we encrypted to avoid re-encrypting on unrelated changes
   const prevApiKeyRef = useRef<string>('');
+  const prevImgbbKeyRef = useRef<string>('');
 
   useEffect(() => {
     const loadSettings = async () => {
-      const saved = localStorage.getItem('jeedom_settings');
-      if (saved) {
+      const parsed = readJSON<Record<string, any> | null>(SETTINGS_KEY, null);
+      if (parsed && typeof parsed === 'object') {
         try {
-          const parsed = JSON.parse(saved);
           if (parsed.apiKey) {
             const decryptedKey = await decryptData(parsed.apiKey);
-            parsed.apiKey = decryptedKey;
             prevApiKeyRef.current = decryptedKey;
             setSecretApiKey(decryptedKey);
+            parsed.apiKey = ''; // Keep plaintext out of React state
+          }
+          if (parsed.imgbbApiKey) {
+            const decryptedImgbb = await decryptData(parsed.imgbbApiKey);
+            prevImgbbKeyRef.current = decryptedImgbb;
+            setSecretImgbbKey(decryptedImgbb);
+            parsed.imgbbApiKey = ''; // Keep plaintext out of React state
           }
           if (!parsed.theme) parsed.theme = 'dark';
-          setSettings(parsed);
+          setSettings({ ...DEFAULT_SETTINGS, ...parsed });
         } catch (e) {
           console.error("Failed to load settings", e);
           setSettings(DEFAULT_SETTINGS);
@@ -37,65 +72,129 @@ export function useSettings() {
     if (!isSettingsLoaded) return;
 
     const saveSettings = async () => {
-      const settingsToSave = { ...settings };
-      if (settingsToSave.apiKey) {
-        setSecretApiKey(settingsToSave.apiKey);
-        if (settingsToSave.apiKey !== prevApiKeyRef.current) {
-          // API key changed — re-encrypt and update the ref
-          settingsToSave.apiKey = await encryptData(settingsToSave.apiKey);
-          prevApiKeyRef.current = settings.apiKey;
-        } else {
-          // API key unchanged — reuse the already-encrypted value from storage
-          // to avoid a costly Web Crypto operation on every settings change
-          try {
-            const stored = localStorage.getItem('jeedom_settings');
-            const parsed = stored ? JSON.parse(stored) : {};
-            if (parsed.apiKey) settingsToSave.apiKey = parsed.apiKey;
-          } catch { /* fall back to re-encrypting */ }
+      const settingsToSave: AppSettings = { ...settings };
+      const effectiveApiKey = (settings.apiKey || getSecretApiKey()).trim();
+      const effectiveImgbbKey = (settings.imgbbApiKey || getSecretImgbbKey()).trim();
+      const storedParsed = readJSON<Record<string, any>>(SETTINGS_KEY, {});
+
+      const persistSecret = async (
+        value: string,
+        storedValue: unknown,
+        prevRef: { current: string },
+      ): Promise<string> => {
+        if (value === prevRef.current && typeof storedValue === 'string' && storedValue && !needsReencryption(storedValue)) {
+          // Unchanged — reuse the stored ciphertext (avoids a Web Crypto operation on every change)
+          return storedValue;
         }
+        try {
+          const encrypted = await encryptData(value);
+          prevRef.current = value;
+          return encrypted;
+        } catch (err) {
+          // Never lose the rest of the configuration because of the vault:
+          // the key stays usable in memory for this session, the user will be asked again later.
+          console.error("Chiffrement impossible, la clé ne sera pas conservée après rechargement :", err);
+          return '';
+        }
+      };
+
+      if (effectiveApiKey) {
+        setSecretApiKey(effectiveApiKey);
+        settingsToSave.apiKey = await persistSecret(effectiveApiKey, storedParsed.apiKey, prevApiKeyRef);
       } else {
         clearSecretApiKey();
         prevApiKeyRef.current = '';
+        settingsToSave.apiKey = '';
       }
-      localStorage.setItem('jeedom_settings', JSON.stringify(settingsToSave));
+
+      if (effectiveImgbbKey) {
+        setSecretImgbbKey(effectiveImgbbKey);
+        settingsToSave.imgbbApiKey = await persistSecret(effectiveImgbbKey, storedParsed.imgbbApiKey, prevImgbbKeyRef);
+      } else {
+        clearSecretImgbbKey();
+        prevImgbbKeyRef.current = '';
+        settingsToSave.imgbbApiKey = '';
+      }
+
+      writeJSON(SETTINGS_KEY, settingsToSave);
+
+      // Purge any plaintext keys from React state immediately after persisting
+      if (settings.apiKey || settings.imgbbApiKey) {
+        setSettings(prev => ({ ...prev, apiKey: '', imgbbApiKey: '' }));
+      }
     };
     saveSettings().catch(err => {
       console.error("Sauvegarde des paramètres échouée :", err);
     });
   }, [settings, isSettingsLoaded]);
-  
-    // Theme Application
+
+  // Theme Application
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
     const metaThemeColor = document.querySelector("meta[name=theme-color]");
     if (metaThemeColor) {
-        metaThemeColor.setAttribute("content", settings.theme === 'dark' ? '#121212' : '#f3f4f6');
+      metaThemeColor.setAttribute("content", settings.theme === 'dark' ? '#121212' : '#f3f4f6');
     }
   }, [settings.theme]);
 
-  const handleImportConfig = (data: { settings?: AppSettings }) => {
-    if (data.settings) {
-      const s = data.settings;
-      if (typeof s.jeedomUrl !== 'string' || typeof s.apiKey !== 'string' || typeof s.refreshInterval !== 'number') {
-        console.error("Import ignoré : données settings invalides", s);
-        return;
-      }
-      setSettings({ ...DEFAULT_SETTINGS, ...s });
+  const handleImportConfig = (
+    data: { settings?: AppSettings },
+    options: ImportSettingsOptions = {},
+  ): ImportSettingsResult => {
+    if (!data.settings) return { applied: false, apiKeyCleared: false };
+    const s = data.settings;
+    if (typeof s.jeedomUrl !== 'string' || typeof s.refreshInterval !== 'number') {
+      console.error("Import ignoré : données settings invalides");
+      return { applied: false, apiKeyCleared: false };
     }
+
+    const importedKey = typeof s.apiKey === 'string' ? s.apiKey.trim() : '';
+    const importedImgbb = typeof s.imgbbApiKey === 'string' ? s.imgbbApiKey.trim() : '';
+    let apiKeyCleared = false;
+
+    if (importedKey) {
+      setSecretApiKey(importedKey);
+    } else if (
+      getSecretApiKey() &&
+      !options.keepApiKey &&
+      normalizeJeedomUrl(s.jeedomUrl) !== normalizeJeedomUrl(settings.jeedomUrl)
+    ) {
+      // The file has no key and points to another Jeedom: never send the current key there
+      // without the user's explicit consent (a shared "template" could exfiltrate it).
+      clearSecretApiKey();
+      apiKeyCleared = true;
+    }
+    if (importedImgbb) setSecretImgbbKey(importedImgbb);
+
+    setSettings({
+      ...DEFAULT_SETTINGS,
+      ...s,
+      apiKey: importedKey,
+      imgbbApiKey: importedImgbb,
+      // An import without PIN must not silently remove the admin PIN protection of this device
+      dashboardPinHash: s.dashboardPinHash || settings.dashboardPinHash,
+    });
+    return { applied: true, apiKeyCleared };
   };
 
-  const performResetConfig = () => {
-      localStorage.removeItem('jeedom_settings');
-      localStorage.removeItem('jeedom_dashboards');
-      localStorage.removeItem('jeedom_widgets');
-      localStorage.removeItem('jeedom_secure_key');
-      localStorage.removeItem('dashboard_pin_lockout');
-      clearSecretApiKey();
-      try {
-          indexedDB.deleteDatabase('easydash_vault');
-      } catch { /* ignore */ }
-      setSettings(DEFAULT_SETTINGS);
-      window.location.reload();
+  const performResetConfig = async () => {
+    // Remove this device's push subscription first (needs the API key to compute the scope)
+    try { await unsubscribeCurrentDevice(); } catch { /* ignore */ }
+
+    clearAppStorage();
+    clearSecretApiKey();
+    clearSecretImgbbKey();
+    resetMasterKeyCache();
+    try {
+      indexedDB.deleteDatabase('easydash_vault');
+    } catch { /* ignore */ }
+    try {
+      if ('caches' in window) {
+        const names = await caches.keys();
+        await Promise.all(names.filter(n => !n.includes('precache')).map(n => caches.delete(n)));
+      }
+    } catch { /* ignore */ }
+    window.location.reload();
   };
 
   return { settings, setSettings, isSettingsLoaded, handleImportConfig, performResetConfig };

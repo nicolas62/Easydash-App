@@ -1,14 +1,28 @@
 // Service using Web Crypto API to encrypt/decrypt sensitive data
 // Algorithm: AES-GCM 256-bit with non-extractable key in IndexedDB (W3C Web Crypto)
+//
+// Web Crypto only exists in secure contexts (HTTPS / localhost). When EasyDash is
+// served over plain HTTP on the local network, secrets are stored with the
+// PLAIN_PREFIX marker instead (the UI warns the user) and are transparently
+// re-encrypted as soon as the app runs in a secure context.
 
 const LEGACY_STORAGE_NAME = 'jeedom_secure_key';
+const PLAIN_PREFIX = 'plain:';
+
+export const isWebCryptoAvailable = (): boolean =>
+    typeof window !== 'undefined' && !!window.crypto?.subtle;
+
+/** True when a stored value was saved without encryption and Web Crypto is now available. */
+export const needsReencryption = (stored: unknown): boolean =>
+    typeof stored === 'string' && stored.startsWith(PLAIN_PREFIX) && isWebCryptoAvailable();
 const DB_NAME = 'easydash_vault';
 const DB_VERSION = 1;
 const STORE_NAME = 'crypto_store';
 const MASTER_KEY_ID = 'master_gcm_key';
 
-// In-memory isolated Vault for runtime secrets (never exposed on window/global)
+// In-memory isolated Vault for runtime secrets (never exposed on window/global or React state)
 let _inMemoryApiKey: string = '';
+let _inMemoryImgbbKey: string = '';
 
 export const setSecretApiKey = (key: string): void => {
     _inMemoryApiKey = (key || '').trim();
@@ -24,6 +38,22 @@ export const hasSecretApiKey = (): boolean => {
 
 export const clearSecretApiKey = (): void => {
     _inMemoryApiKey = '';
+};
+
+export const setSecretImgbbKey = (key: string): void => {
+    _inMemoryImgbbKey = (key || '').trim();
+};
+
+export const getSecretImgbbKey = (): string => {
+    return _inMemoryImgbbKey;
+};
+
+export const hasSecretImgbbKey = (): boolean => {
+    return _inMemoryImgbbKey.length > 0;
+};
+
+export const clearSecretImgbbKey = (): void => {
+    _inMemoryImgbbKey = '';
 };
 
 // Helper: Convert ArrayBuffer to Hex String
@@ -63,10 +93,11 @@ const openVaultDB = (): Promise<IDBDatabase> => {
 };
 
 const getStoredKeyFromIDB = async (): Promise<CryptoKey | null> => {
+    let db: IDBDatabase | null = null;
     try {
-        const db = await openVaultDB();
+        db = await openVaultDB();
         return await new Promise((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readonly');
+            const tx = db!.transaction(STORE_NAME, 'readonly');
             const store = tx.objectStore(STORE_NAME);
             const req = store.get(MASTER_KEY_ID);
             req.onsuccess = () => resolve(req.result || null);
@@ -74,22 +105,43 @@ const getStoredKeyFromIDB = async (): Promise<CryptoKey | null> => {
         });
     } catch {
         return null;
+    } finally {
+        db?.close();
     }
 };
 
 const saveKeyToIDB = async (key: CryptoKey): Promise<void> => {
     const db = await openVaultDB();
-    await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.put(key, MASTER_KEY_ID);
-        req.onsuccess = () => resolve();
-        req.onerror = () => reject(req.error);
-    });
+    try {
+        await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            const store = tx.objectStore(STORE_NAME);
+            const req = store.put(key, MASTER_KEY_ID);
+            req.onsuccess = () => resolve();
+            req.onerror = () => reject(req.error);
+        });
+    } finally {
+        db.close();
+    }
 };
 
-// In-memory cached CryptoKey reference
-let _cachedMasterKey: CryptoKey | null = null;
+// In-memory cached CryptoKey reference. The promise is memoized so that two
+// concurrent encryptions on first run cannot generate two different master keys.
+let _masterKeyPromise: Promise<CryptoKey> | null = null;
+
+export const resetMasterKeyCache = (): void => {
+    _masterKeyPromise = null;
+};
+
+const getMasterKey = (): Promise<CryptoKey> => {
+    if (!_masterKeyPromise) {
+        _masterKeyPromise = loadOrCreateMasterKey().catch(err => {
+            _masterKeyPromise = null;
+            throw err;
+        });
+    }
+    return _masterKeyPromise;
+};
 
 /**
  * Get or create the Master CryptoKey.
@@ -97,13 +149,10 @@ let _cachedMasterKey: CryptoKey | null = null;
  * Even through DevTools / console, `crypto.subtle.exportKey` will throw an error
  * because the browser engine forbids extracting raw key material.
  */
-const getMasterKey = async (): Promise<CryptoKey> => {
-    if (_cachedMasterKey) return _cachedMasterKey;
-
+const loadOrCreateMasterKey = async (): Promise<CryptoKey> => {
     // 1. Check if key is already in IndexedDB
     const existingKey = await getStoredKeyFromIDB();
     if (existingKey) {
-        _cachedMasterKey = existingKey;
         return existingKey;
     }
 
@@ -120,7 +169,6 @@ const getMasterKey = async (): Promise<CryptoKey> => {
             );
             await saveKeyToIDB(importedKey);
             localStorage.removeItem(LEGACY_STORAGE_NAME); // Purge from localStorage permanently!
-            _cachedMasterKey = importedKey;
             return importedKey;
         } catch (e) {
             console.warn("Échec migration clé legacy, génération d'une nouvelle clé:", e);
@@ -139,12 +187,15 @@ const getMasterKey = async (): Promise<CryptoKey> => {
     );
 
     await saveKeyToIDB(newKey);
-    _cachedMasterKey = newKey;
     return newKey;
 };
 
 export const encryptData = async (text: string): Promise<string> => {
     if (!text) return text;
+    if (!isWebCryptoAvailable()) {
+        // Non-secure context (HTTP on the LAN): no Web Crypto → stored unencrypted.
+        return `${PLAIN_PREFIX}${text}`;
+    }
     try {
         const key = await getMasterKey();
         const iv = window.crypto.getRandomValues(new Uint8Array(12));
@@ -168,7 +219,14 @@ export const encryptData = async (text: string): Promise<string> => {
 };
 
 export const decryptData = async (cipherText: string): Promise<string> => {
-    if (!cipherText || !cipherText.includes(':')) return cipherText;
+    if (!cipherText) return cipherText;
+    if (cipherText.startsWith(PLAIN_PREFIX)) return cipherText.slice(PLAIN_PREFIX.length);
+    if (!cipherText.includes(':')) return cipherText; // legacy plaintext value
+
+    if (!isWebCryptoAvailable()) {
+        console.warn("Valeur chiffrée mais Web Crypto indisponible (accès HTTP) : la clé doit être ressaisie.");
+        return '';
+    }
 
     try {
         const [ivHex, dataHex] = cipherText.split(':');

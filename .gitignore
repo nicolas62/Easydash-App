@@ -34,3 +34,7 @@ Thumbs.db
 
 # Claude agent workspace
 .agent/
+
+# Playwright
+test-results/
+playwright-report/

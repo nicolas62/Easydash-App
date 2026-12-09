@@ -3,7 +3,16 @@ import { AppSettings, Dashboard, WidgetConfig, JeedomCommand } from '../types';
 import { testJeedomConnection } from '../services/jeedomService';
 import { Save, X, Moon, Sun, Activity, RefreshCw, Download, Upload, FileJson, Wifi, WifiOff, Lock, CloudUpload, CloudDownload, LogIn, LogOut, Shield, Bell, Eye, EyeOff, CheckCircle2, AlertTriangle, Key } from 'lucide-react';
 import { hashPin, verifyPin } from '../utils/crypto';
-import { hasSecretApiKey, getSecretApiKey } from '../services/cryptoService';
+import {
+    hasSecretApiKey,
+    getSecretApiKey,
+    clearSecretApiKey,
+    hasSecretImgbbKey,
+    getSecretImgbbKey,
+    clearSecretImgbbKey,
+    isWebCryptoAvailable,
+} from '../services/cryptoService';
+import { normalizeJeedomUrl } from '../utils/jeedomUrl';
 import SettingsHealthTab from './SettingsHealthTab';
 import AlertsTab from './alerts/AlertsTab';
 import { useGoogleDrive } from '../hooks/useGoogleDrive';
@@ -19,7 +28,7 @@ interface SettingsModalProps {
     widgets?: WidgetConfig[];
     commands?: JeedomCommand[];
     alertHistoryRefreshKey?: number;
-    onImport?: (data: { settings?: AppSettings, dashboards?: Dashboard[], widgets?: WidgetConfig[] }, mode: 'replace' | 'merge') => void;
+    onImport?: (data: { settings?: AppSettings, dashboards?: Dashboard[], widgets?: WidgetConfig[] }, mode: 'replace' | 'merge', options?: { keepApiKey?: boolean }) => void;
 }
 
 type Tab = 'general' | 'health' | 'data' | 'alerts' | 'security';
@@ -34,12 +43,15 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
     const [isMixedContent, setIsMixedContent] = useState(false);
 
     const fileInputRef = useRef<HTMLInputElement>(null);
-    const { login, logout, isAuthenticated, user, saveConfigToDrive, loadConfigFromDrive, isGapiLoaded } = useGoogleDrive();
+    const { prepare: prepareDrive, login, logout, isAuthenticated, user, authError: driveAuthError, saveConfigToDrive, loadConfigFromDrive } = useGoogleDrive();
     const [driveLoading, setDriveLoading] = useState(false);
     const [driveStatus, setDriveStatus] = useState<{ message: string, type: 'success' | 'error' } | null>(null);
     const [isPrivacyPolicyOpen, setIsPrivacyPolicyOpen] = useState(false);
     const [pendingImport, setPendingImport] = useState<{ settings?: AppSettings, dashboards?: Dashboard[], widgets?: WidgetConfig[] } | null>(null);
     const [importError, setImportError] = useState<string | null>(null);
+    // Import of a file without API key that points to another Jeedom URL: ask before reusing the key
+    const [askKeepApiKey, setAskKeepApiKey] = useState(false);
+    const isSecureStorage = isWebCryptoAvailable();
 
     // Security tab state
     const [currentPin, setCurrentPin] = useState('');
@@ -52,9 +64,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
 
     // Secure API key state (masking from DOM)
     const hasExistingApiKey = !!settings.apiKey || hasSecretApiKey();
-    const hasExistingImgbbKey = !!settings.imgbbApiKey;
+    const hasExistingImgbbKey = !!settings.imgbbApiKey || hasSecretImgbbKey();
     const [isEditingApiKey, setIsEditingApiKey] = useState(false);
     const [isEditingImgbbKey, setIsEditingImgbbKey] = useState(false);
+    const [includeSecretsInExport, setIncludeSecretsInExport] = useState(false);
 
     // Sync form data when settings change or modal opens
     useEffect(() => {
@@ -69,6 +82,11 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
             setIsEditingImgbbKey(false);
         }
     }, [isOpen, settings]);
+
+    // Google Identity Services is loaded only when the backup tab is displayed (never at start-up)
+    useEffect(() => {
+        if (isOpen && activeTab === 'data') void prepareDrive();
+    }, [isOpen, activeTab, prepareDrive]);
 
     // Check for Mixed Content warning
     useEffect(() => {
@@ -110,12 +128,18 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
     const handleSubmit = (e: React.FormEvent) => {
         e.preventDefault();
         const settingsToSave = { ...formData };
-        // If user didn't edit the masked API keys, preserve the existing secure values
-        if (!isEditingApiKey && hasExistingApiKey) {
-            settingsToSave.apiKey = settings.apiKey || getSecretApiKey();
+        if (isEditingApiKey && !formData.apiKey.trim()) {
+            clearSecretApiKey();
+            settingsToSave.apiKey = '';
+        } else if (!isEditingApiKey && hasExistingApiKey) {
+            // Keep plaintext out of React state; useSettings preserves the encrypted vault entry
+            settingsToSave.apiKey = '';
         }
-        if (!isEditingImgbbKey && hasExistingImgbbKey) {
-            settingsToSave.imgbbApiKey = settings.imgbbApiKey;
+        if (isEditingImgbbKey && !(formData.imgbbApiKey || '').trim()) {
+            clearSecretImgbbKey();
+            settingsToSave.imgbbApiKey = '';
+        } else if (!isEditingImgbbKey && hasExistingImgbbKey) {
+            settingsToSave.imgbbApiKey = '';
         }
         onSave(settingsToSave);
         onClose();
@@ -133,15 +157,28 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
         setTestMessage(result.message);
     };
 
-    // Export Logic
-    const handleExport = () => {
-        const data = {
-            settings: formData,
+    const buildExportPayload = () => {
+        const exportedSettings: AppSettings = { ...formData };
+        if (includeSecretsInExport) {
+            exportedSettings.apiKey = formData.apiKey || getSecretApiKey();
+            exportedSettings.imgbbApiKey = formData.imgbbApiKey || getSecretImgbbKey();
+        } else {
+            exportedSettings.apiKey = '';
+            exportedSettings.imgbbApiKey = '';
+            delete exportedSettings.dashboardPinHash;
+        }
+        return {
+            settings: exportedSettings,
             dashboards: dashboards || [],
             widgets: widgets || [],
             exportDate: new Date().toISOString(),
             version: 1
         };
+    };
+
+    // Export Logic
+    const handleExport = () => {
+        const data = buildExportPayload();
 
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
@@ -189,10 +226,22 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
         reader.readAsText(file);
     };
 
-    const confirmImport = (mode: 'replace' | 'merge') => {
-        if (pendingImport && onImport) {
-            onImport(pendingImport, mode);
+    const confirmImport = (mode: 'replace' | 'merge', keepApiKey?: boolean) => {
+        if (!pendingImport || !onImport) {
+            setPendingImport(null);
+            return;
         }
+        const s = pendingImport.settings;
+        const importedHasKey = !!(s && typeof s.apiKey === 'string' && s.apiKey.trim());
+        const urlChanges = !!s && typeof s.jeedomUrl === 'string'
+            && normalizeJeedomUrl(s.jeedomUrl) !== normalizeJeedomUrl(settings.jeedomUrl);
+        if (mode === 'replace' && keepApiKey === undefined && !importedHasKey && urlChanges && hasExistingApiKey) {
+            // e.g. the same Jeedom reached through its local (http) and external (https) URL
+            setAskKeepApiKey(true);
+            return;
+        }
+        onImport(pendingImport, mode, { keepApiKey: !!keepApiKey });
+        setAskKeepApiKey(false);
         setPendingImport(null);
     };
 
@@ -200,13 +249,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
         setDriveLoading(true);
         setDriveStatus(null);
         try {
-            const data = {
-                settings: formData,
-                dashboards: dashboards || [],
-                widgets: widgets || [],
-                exportDate: new Date().toISOString(),
-                version: 1
-            };
+            const data = buildExportPayload();
             await saveConfigToDrive(data);
             setDriveStatus({ message: "Configuration sauvegardée sur Google Drive !", type: 'success' });
         } catch (error) {
@@ -221,7 +264,12 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
         setDriveStatus(null);
         try {
             const data = await loadConfigFromDrive();
+            if (data && !validateImport(data)) {
+                setDriveStatus({ message: "Le fichier de configuration Drive est invalide.", type: 'error' });
+                return;
+            }
             if (data) {
+                setAskKeepApiKey(false);
                 setPendingImport(data);
                 setDriveStatus({ message: "Configuration chargée. Choisissez le mode d'import ci-dessous.", type: 'success' });
             }
@@ -347,8 +395,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
                                             className="w-full bg-input-bg border border-border text-content-primary rounded-lg p-3 focus:ring-2 focus:ring-jeedom-500 focus:border-transparent outline-none transition-all"
                                         />
                                         <p className="text-[10px] text-content-secondary mt-1 ml-1">
-                                            Conseil : Si Jeedom est dans un sous-dossier, ajoutez-le (ex: /jeedom).
+                                            Conseil : Si Jeedom est dans un sous-dossier, ajoutez-le (ex: /jeedom). Une URL locale (http://192.168.x.x) ou externe (https://…) fonctionne.
                                         </p>
+
+                                        {!isSecureStorage && (
+                                            <div className="mt-2 p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg flex items-start gap-2 text-amber-400 text-xs">
+                                                <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                                                <span>
+                                                    <strong>Accès en HTTP :</strong> EasyDash fonctionne, mais le navigateur n'autorise pas le chiffrement hors HTTPS. La clé API est donc conservée sans chiffrement sur cet appareil, et les notifications push, l'installation de l'application et le mode hors-ligne sont indisponibles. Passez par HTTPS (reverse proxy) pour en bénéficier.
+                                                </span>
+                                            </div>
+                                        )}
                                         
                                         {isMixedContent && (
                                             <div className="mt-2 p-3 bg-red-500/10 border border-red-500/20 rounded-lg flex items-start gap-2 text-red-400 text-xs">
@@ -365,9 +422,15 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
                                         <div className="flex items-center justify-between mb-1">
                                             <label className="block text-sm font-medium text-content-secondary">Clé API (Core)</label>
                                             {hasExistingApiKey && !isEditingApiKey && (
-                                                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
-                                                    <Lock size={10} /> Protégée & Chiffrée
-                                                </span>
+                                                isSecureStorage ? (
+                                                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20">
+                                                        <Lock size={10} /> Protégée & Chiffrée
+                                                    </span>
+                                                ) : (
+                                                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20">
+                                                        <Lock size={10} /> Masquée (non chiffrée en HTTP)
+                                                    </span>
+                                                )
                                             )}
                                         </div>
 
@@ -592,6 +655,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
                             <div className="space-y-4">
                                 <div>
                                     <h4 className="text-sm font-medium text-content-primary mb-3">Sauvegarde</h4>
+                                    <label className="flex items-start gap-2.5 p-3 mb-3 rounded-xl bg-dark-card border border-border cursor-pointer select-none">
+                                        <input
+                                            type="checkbox"
+                                            checked={includeSecretsInExport}
+                                            onChange={e => setIncludeSecretsInExport(e.target.checked)}
+                                            className="mt-0.5 rounded text-jeedom-500 focus:ring-jeedom-500"
+                                        />
+                                        <span className="text-xs text-content-secondary leading-relaxed">
+                                            <strong className="text-content-primary">Inclure les clés API et le code PIN admin</strong> dans l'export / Google Drive (à n'activer que pour une sauvegarde personnelle en lieu sûr).
+                                        </span>
+                                    </label>
                                     <button 
                                         onClick={handleExport}
                                         className="w-full bg-dark-card hover:bg-input-bg border border-border text-content-primary py-3 px-4 rounded-xl flex items-center justify-center gap-2 transition-colors"
@@ -600,7 +674,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
                                         <span>Exporter la configuration (JSON)</span>
                                     </button>
                                     <p className="text-xs text-content-secondary mt-2 px-1">
-                                        Télécharge un fichier contenant vos paramètres, dashboards et widgets. Gardez ce fichier en lieu sûr.
+                                        Télécharge un fichier contenant vos paramètres, dashboards et widgets{includeSecretsInExport ? ' (avec secrets en clair)' : ' (sans les clés API ni le PIN admin)'}.
                                     </p>
                                 </div>
 
@@ -626,7 +700,35 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
                                     {importError && (
                                         <p className="mt-2 text-xs text-red-400 px-1">{importError}</p>
                                     )}
-                                    {pendingImport ? (
+                                    {pendingImport && askKeepApiKey ? (
+                                        <div className="mt-3 p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 space-y-2 animate-in fade-in slide-in-from-top-2 duration-200">
+                                            <p className="text-xs font-medium text-amber-400">Autre URL Jeedom dans le fichier</p>
+                                            <p className="text-xs text-content-secondary">
+                                                Le fichier pointe vers <span className="font-mono text-content-primary break-all">{pendingImport.settings?.jeedomUrl || '(vide)'}</span> et ne contient pas de clé API.
+                                                Faut-il utiliser votre clé actuelle avec cette URL ? Répondez « oui » uniquement s'il s'agit du même Jeedom (par exemple son accès local et son accès externe).
+                                            </p>
+                                            <div className="flex gap-2">
+                                                <button
+                                                    onClick={() => confirmImport('replace', true)}
+                                                    className="flex-1 py-2 px-3 rounded-lg bg-jeedom-500 hover:bg-jeedom-400 text-white text-xs font-medium transition-colors"
+                                                >
+                                                    Oui, même Jeedom
+                                                </button>
+                                                <button
+                                                    onClick={() => confirmImport('replace', false)}
+                                                    className="flex-1 py-2 px-3 rounded-lg bg-dark-card hover:bg-input-bg border border-border text-content-primary text-xs font-medium transition-colors"
+                                                >
+                                                    Non, je ressaisirai la clé
+                                                </button>
+                                                <button
+                                                    onClick={() => { setAskKeepApiKey(false); setPendingImport(null); }}
+                                                    className="py-2 px-3 rounded-lg bg-dark-card hover:bg-input-bg border border-border text-content-secondary text-xs transition-colors"
+                                                >
+                                                    Annuler
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : pendingImport ? (
                                         <div className="mt-3 p-3 rounded-xl border border-jeedom-500/40 bg-jeedom-500/10 space-y-2 animate-in fade-in slide-in-from-top-2 duration-200">
                                             <p className="text-xs font-medium text-jeedom-500">Fichier chargé — comment l'appliquer ?</p>
                                             <div className="flex gap-2">
@@ -650,7 +752,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
                                                 </button>
                                             </div>
                                             <p className="text-xs text-content-secondary">
-                                                <span className="text-jeedom-500 font-medium">Fusionner</span> : ajoute les nouveaux dashboards/widgets sans toucher à l'existant.<br />
+                                                <span className="text-jeedom-500 font-medium">Fusionner</span> : ajoute les nouveaux dashboards/widgets sans toucher à l'existant (vos paramètres sont conservés).<br />
                                                 <span className="text-orange-400 font-medium">Remplacer</span> : écrase toute la configuration actuelle.
                                             </p>
                                         </div>
@@ -691,6 +793,10 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ isOpen, onClose, settings
                                             </div>
                                         )}
                                     </div>
+
+                                    {driveAuthError && (
+                                        <p className="mb-3 text-[11px] text-red-400">{driveAuthError}</p>
+                                    )}
 
                                     {isAuthenticated ? (
                                         <div className="space-y-3">

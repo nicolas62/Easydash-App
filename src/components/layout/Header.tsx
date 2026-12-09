@@ -43,7 +43,7 @@ const Header: React.FC<HeaderProps> = ({
           className="flex items-center gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-jeedom-500 focus-visible:ring-offset-2 focus-visible:ring-offset-dark-surface rounded-lg group"
         >
           <div className={`w-8 h-8 rounded-lg overflow-hidden shadow-lg shadow-jeedom-900/50 transition-transform duration-200 ${isMainMenuPopping ? 'animate-pop' : (isMainMenuOpen ? 'scale-90 rotate-3' : 'group-hover:animate-bounce-subtle')}`}>
-            <img src="/logo.png" alt="EasyDash" className="w-full h-full object-cover" />
+            <img src="/logo-mark.png" alt="EasyDash" width={32} height={32} className="w-full h-full object-cover" />
           </div>
           <div className="hidden sm:block">
             <h1 className="font-bold text-lg tracking-tight text-content-primary">EasyDash</h1>

@@ -1,6 +1,8 @@
 import { AlertRule, AlertHistory, AlertState, AlertConditionType } from '../types';
+import { writeJSON } from '../utils/storage';
 
 const RULES_KEY   = 'jeedom_alert_rules';
+export const RULES_STORAGE_KEY = RULES_KEY;
 const HISTORY_KEY = 'jeedom_alert_history';
 const STATE_KEY   = 'jeedom_alert_state';
 
@@ -16,7 +18,7 @@ export function loadRules(): AlertRule[] {
 }
 
 export function saveRules(rules: AlertRule[]): void {
-    localStorage.setItem(RULES_KEY, JSON.stringify(rules));
+    writeJSON(RULES_KEY, rules);
 }
 
 export function loadHistory(): AlertHistory[] {
@@ -29,7 +31,7 @@ export function loadHistory(): AlertHistory[] {
 export function saveHistory(history: AlertHistory[]): void {
     // Garder seulement les MAX_HISTORY entrées les plus récentes
     const trimmed = history.slice(-MAX_HISTORY);
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(trimmed));
+    writeJSON(HISTORY_KEY, trimmed);
 }
 
 export function loadStates(): Map<string, AlertState> {
@@ -42,7 +44,7 @@ export function loadStates(): Map<string, AlertState> {
 }
 
 export function saveStates(states: Map<string, AlertState>): void {
-    localStorage.setItem(STATE_KEY, JSON.stringify([...states.values()]));
+    writeJSON(STATE_KEY, [...states.values()]);
 }
 
 // ─── Condition evaluation ────────────────────────────────────────────────────
@@ -109,34 +111,62 @@ function buildMessage(rule: AlertRule, value: string | number): string {
     return `${rule.cmdName || rule.cmdId} : ${value}${unit} (seuil ${rule.threshold}${unit})`;
 }
 
-export function dispatchNotification(rule: AlertRule, value: string | number): void {
-    const title   = rule.name;
-    const body    = buildMessage(rule, value);
-
-    // Toast via custom event (écouté dans App.tsx)
-    if (rule.channel === 'toast' || rule.channel === 'both') {
-        window.dispatchEvent(new CustomEvent('easydash:alert', {
-            detail: { title, body, severity: rule.severity }
-        }));
+/**
+ * Shows a system notification without ever throwing.
+ * - Chrome on Android forbids `new Notification()` ("Illegal constructor"): the service
+ *   worker registration must be used instead.
+ * - Safari on iOS (outside an installed PWA) and plain-HTTP pages may not expose
+ *   `Notification` at all.
+ */
+async function showSystemNotification(title: string, options: NotificationOptions): Promise<void> {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
+    try {
+        if ('serviceWorker' in navigator) {
+            const reg = await navigator.serviceWorker.getRegistration();
+            if (reg) {
+                await reg.showNotification(title, options);
+                return;
+            }
+        }
+        new Notification(title, options);
+    } catch (e) {
+        console.warn('[alerts] Notification système impossible :', e);
     }
+}
 
-    // Notification API système
-    if (rule.channel === 'notification' || rule.channel === 'both') {
-        if (Notification.permission === 'granted') {
-            new Notification(title, {
+export function dispatchNotification(rule: AlertRule, value: string | number): void {
+    try {
+        const title   = rule.name;
+        const body    = buildMessage(rule, value);
+
+        // Toast via custom event (écouté dans App.tsx)
+        if (rule.channel === 'toast' || rule.channel === 'both') {
+            window.dispatchEvent(new CustomEvent('easydash:alert', {
+                detail: { title, body, severity: rule.severity }
+            }));
+        }
+
+        // Notification système (jamais bloquante, jamais d'exception)
+        if (rule.channel === 'notification' || rule.channel === 'both') {
+            const options: NotificationOptions = {
                 body,
-                icon: '/logo.png',
+                icon: '/pwa-192.png',
+                badge: '/badge-96.png',
                 tag: rule.id,
                 silent: rule.severity === 'info',
-            });
-        } else if (Notification.permission === 'default') {
-            // Demande la permission silencieusement
-            Notification.requestPermission().then(perm => {
-                if (perm === 'granted') {
-                    new Notification(title, { body, icon: '/logo.png', tag: rule.id });
-                }
-            });
+            };
+            if ('Notification' in window && Notification.permission === 'default') {
+                Notification.requestPermission()
+                    .then(perm => { if (perm === 'granted') void showSystemNotification(title, options); })
+                    .catch(() => undefined);
+            } else {
+                void showSystemNotification(title, options);
+            }
         }
+    } catch (e) {
+        // An alert must never break the dashboard
+        console.warn('[alerts] dispatchNotification a échoué :', e);
     }
 }
 

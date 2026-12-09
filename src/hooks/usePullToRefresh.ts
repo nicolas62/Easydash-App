@@ -1,6 +1,6 @@
 import { useState, useRef, RefObject } from 'react';
 
-export function usePullToRefresh(mainRef: RefObject<HTMLElement>, onRefresh: () => Promise<void>) {
+export function usePullToRefresh(mainRef: RefObject<HTMLElement | null>, onRefresh: () => Promise<void>) {
   const [pullChange, setPullChange] = useState(0);
   const touchStartRef = useRef<number>(0);
 

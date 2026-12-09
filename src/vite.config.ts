@@ -1,14 +1,31 @@
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export default defineConfig(({ mode }) => {
-    const env = loadEnv(mode, '.', '');
+// Single source of truth for the version: package.json
+const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf-8'));
+const APP_VERSION: string = pkg.version;
+
+/** Emits /version.json at build time (no more hand-maintained copy in public/). */
+const versionJson = (): Plugin => ({
+  name: 'easydash-version-json',
+  apply: 'build',
+  generateBundle() {
+    this.emitFile({
+      type: 'asset',
+      fileName: 'version.json',
+      source: `${JSON.stringify({ version: APP_VERSION }, null, 2)}\n`,
+    });
+  },
+});
+
+export default defineConfig(() => {
     return {
       server: {
         port: 3000,
@@ -19,42 +36,43 @@ export default defineConfig(({ mode }) => {
       },
       plugins: [
         react(),
+        versionJson(),
         VitePWA({
           registerType: 'autoUpdate',
           strategies: 'injectManifest',
           srcDir: 'src',
           filename: 'sw.ts',
           injectManifest: {
-            // Exclude large files (logo.png is 6 MB — too large to precache)
-            globPatterns: ['**/*.{js,css,html,ico,svg,woff2}'],
+            globPatterns: ['**/*.{js,css,html,ico,svg,png,woff2}'],
           },
-          includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'masked-icon.svg'],
           manifest: {
-            short_name: "EasyDash",
-            name: "EasyDash",
+            id: '/',
+            name: 'EasyDash – Dashboard Jeedom',
+            short_name: 'EasyDash',
+            description: 'Interface domotique moderne et personnalisable pour Jeedom. Idéal pour tablette murale et smartphone.',
+            lang: 'fr',
+            start_url: '/',
+            scope: '/',
+            display: 'standalone',
+            // Wall tablets are often in landscape: never force an orientation
+            orientation: 'any',
+            theme_color: '#121212',
+            background_color: '#121212',
+            categories: ['utilities', 'productivity'],
             icons: [
-              {
-                src: "/logo.png",
-                type: "image/png",
-                sizes: "192x192"
-              },
-              {
-                src: "/logo.png",
-                type: "image/png",
-                sizes: "512x512"
-              }
+              { src: '/pwa-192.png', type: 'image/png', sizes: '192x192', purpose: 'any' },
+              { src: '/pwa-512.png', type: 'image/png', sizes: '512x512', purpose: 'any' },
+              { src: '/pwa-maskable-512.png', type: 'image/png', sizes: '512x512', purpose: 'maskable' },
             ],
-            start_url: ".",
-            display: "standalone",
-            theme_color: "#121212",
-            background_color: "#121212",
-            orientation: "portrait"
           },
         })
       ],
       define: {
-        'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY || ''),
-        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY || '')
+        __APP_VERSION__: JSON.stringify(APP_VERSION),
+      },
+      esbuild: {
+        // Debug logs are dropped from the production bundle (warnings and errors are kept)
+        pure: ['console.log', 'console.info', 'console.debug'],
       },
       resolve: {
         alias: {

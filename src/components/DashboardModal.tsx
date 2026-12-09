@@ -3,6 +3,8 @@ import { Dashboard } from '../types';
 import IconSelector from './IconSelector';
 import { X, Check, Image, Trash2 } from 'lucide-react';
 import { uploadImage } from '../services/imageService';
+import { getSecretImgbbKey } from '../services/cryptoService';
+import { generateId } from '../utils/id';
 
 interface DashboardModalProps {
     isOpen: boolean;
@@ -20,13 +22,17 @@ const DashboardModal: React.FC<DashboardModalProps> = ({ isOpen, onClose, onSave
     });
     const [isUploading, setIsUploading] = useState(false);
     const [uploadError, setUploadError] = useState<string | null>(null);
+    // Without an ImgBB key, images go to catbox.moe: public and permanent → explicit consent
+    const effectiveImgbbKey = imgbbApiKey || getSecretImgbbKey();
+    const [catboxConsent, setCatboxConsent] = useState(false);
+    const uploadBlocked = !effectiveImgbbKey && !catboxConsent;
 
     useEffect(() => {
         if (initialData) {
             setDashboard(initialData);
         } else {
             setDashboard({
-                id: crypto.randomUUID(),
+                id: generateId(),
                 name: '',
                 icon: 'home'
             });
@@ -50,7 +56,8 @@ const DashboardModal: React.FC<DashboardModalProps> = ({ isOpen, onClose, onSave
         setUploadError(null);
 
         try {
-            const url = await uploadImage(file, imgbbApiKey);
+            if (uploadBlocked) throw new Error("Acceptez d'abord la publication sur catbox.moe, ou ajoutez une clé ImgBB.");
+            const url = await uploadImage(file, effectiveImgbbKey);
             setDashboard(prev => ({ ...prev, backgroundImage: url }));
         } catch (err: any) {
             setUploadError(err.message || 'Erreur lors de l\'upload');
@@ -119,7 +126,7 @@ const DashboardModal: React.FC<DashboardModalProps> = ({ isOpen, onClose, onSave
                                     type="file" 
                                     accept="image/*"
                                     onChange={handleImageUpload}
-                                    disabled={isUploading}
+                                    disabled={isUploading || uploadBlocked}
                                     className="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
                                     id="bg-upload"
                                 />
@@ -129,19 +136,36 @@ const DashboardModal: React.FC<DashboardModalProps> = ({ isOpen, onClose, onSave
                                     <>
                                         <Image className="text-content-secondary mb-2" size={32} />
                                         <span className="text-sm font-medium text-content-primary">Cliquez pour uploader une image</span>
-                                        <span className="text-xs text-content-secondary mt-1">Hébergé gratuitement via API</span>
+                                        <span className="text-xs text-content-secondary mt-1">
+                                            {effectiveImgbbKey ? 'Hébergée sur votre compte ImgBB' : 'Hébergée publiquement sur catbox.moe'}
+                                        </span>
                                     </>
                                 )}
                             </div>
                         )}
                         {uploadError && <p className="text-red-400 text-xs mt-2">{uploadError}</p>}
+
+                        {!effectiveImgbbKey && !dashboard.backgroundImage && (
+                            <label className="flex items-start gap-2 mt-3 p-3 rounded-lg border border-amber-500/30 bg-amber-500/10 text-xs text-amber-300 cursor-pointer select-none">
+                                <input
+                                    type="checkbox"
+                                    checked={catboxConsent}
+                                    onChange={e => setCatboxConsent(e.target.checked)}
+                                    className="mt-0.5 rounded"
+                                />
+                                <span>
+                                    J'accepte que l'image soit <strong>publiée publiquement et définitivement</strong> sur catbox.moe (impossible à supprimer ensuite). Évitez les photos de l'intérieur de votre logement.
+                                </span>
+                            </label>
+                        )}
                         
                         <div className="text-xs text-content-secondary mt-3 space-y-1 bg-dark-bg p-3 rounded-lg border border-border">
                             <p className="font-medium text-content-primary mb-1">Limitations :</p>
                             <ul className="list-disc pl-4 space-y-1">
                                 <li>Taille maximale : <strong>5 Mo</strong>.</li>
                                 <li>L'hébergement par défaut (Catbox) peut être bloqué par certains navigateurs (CORS).</li>
-                                <li>Pour plus de fiabilité, ajoutez une <strong>clé API ImgBB</strong> dans les paramètres.</li>
+                                <li>Pour plus de fiabilité et garder la main sur vos images (suppression possible), ajoutez une <strong>clé API ImgBB</strong> dans les paramètres.</li>
+                                <li>Toute image hébergée est accessible à quiconque connaît son lien.</li>
                             </ul>
                         </div>
                     </div>

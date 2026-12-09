@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { WidgetConfig, JeedomCommand, JeedomScenario } from '../types';
 import { ICONS, DYNAMIC_ICONS } from '../constants';
 import { executeJeedomCommand, executeScenario, stopScenario } from '../services/jeedomService';
@@ -8,18 +8,24 @@ import { useChartData } from '../hooks/useChartData';
 import CameraWidget from './CameraWidget';
 import ThermostatWidget from './ThermostatWidget';
 import WeatherWidget from './WeatherWidget';
-import ChartWidget from './widgets/ChartWidget';
+import { lazyWithReload } from '../utils/lazyWithReload';
 import InfoWidget from './widgets/InfoWidget';
 import ActionWidget from './widgets/ActionWidget';
 import SliderWidget from './widgets/SliderWidget';
 import AlarmWidget from './widgets/AlarmWidget';
 import ShutterWidget from './widgets/ShutterWidget';
 import VariableWidget from './widgets/VariableWidget';
+import MessageWidget from './widgets/MessageWidget';
+
+// recharts (~370 kB) is only downloaded when a chart widget is displayed
+const ChartWidget = lazyWithReload(() => import('./widgets/ChartWidget'));
 
 
 interface WidgetCardProps extends React.HTMLAttributes<HTMLDivElement> {
     widget: WidgetConfig;
     commands: JeedomCommand[];
+    /** Index of `commands` by id, built once per update by the parent (avoids O(n) lookups). */
+    commandsById?: Map<string, JeedomCommand>;
     scenarios?: JeedomScenario[];
     settings: any;
     editMode: boolean;
@@ -31,7 +37,7 @@ interface WidgetCardProps extends React.HTMLAttributes<HTMLDivElement> {
 }
 
 const WidgetCard = React.forwardRef<HTMLDivElement, WidgetCardProps>(({
-    widget, commands, scenarios = [], settings, editMode,
+    widget, commands, commandsById, scenarios = [], settings, editMode,
     isConnected = true, onEdit, onDelete, onScenarioClick, onActionSuccess,
     className, style, ...props
 }, ref) => {
@@ -54,10 +60,14 @@ const WidgetCard = React.forwardRef<HTMLDivElement, WidgetCardProps>(({
     const isAlarm = widget.type === 'alarm';
     const isShutter = widget.type === 'shutter';
     const isVariable = widget.type === 'variable';
+    const isMessage = widget.type === 'message';
 
     // Fetch chart history
     // O(1) lookup map — replaces multiple O(n) .find() calls
-    const commandsMap = useMemo(() => new Map(commands.map(c => [String(c.id), c])), [commands]);
+    const commandsMap = useMemo(
+        () => commandsById ?? new Map(commands.map(c => [String(c.id), c])),
+        [commandsById, commands],
+    );
 
     // Find commands
     const mainCommand = useMemo(() => {
@@ -147,7 +157,7 @@ const WidgetCard = React.forwardRef<HTMLDivElement, WidgetCardProps>(({
     const handleAction = async (e: React.MouseEvent) => {
         if (editMode || !isConnected) return;
         e.stopPropagation();
-        if (widget.type === 'info' || widget.type === 'alarm' || widget.type === 'variable') return;
+        if (widget.type === 'info' || widget.type === 'alarm' || widget.type === 'variable' || widget.type === 'message') return;
 
         setLoading(true);
         const previousValue = mainValue !== undefined ? mainValue : mainCommand?.value;
@@ -229,8 +239,8 @@ const WidgetCard = React.forwardRef<HTMLDivElement, WidgetCardProps>(({
                 className={`
                     h-full w-full rounded-xl flex flex-col overflow-hidden relative
                     transition-all duration-300 shadow-lg select-none animate-fade-in-up
-                    ${editMode ? 'cursor-move ring-2 ring-dashed ring-gray-500 opacity-90' : 'cursor-pointer'}
-                    ${!editMode && 'hover:shadow-xl hover:scale-[1.02] active:scale-95'}
+                    ${editMode ? 'cursor-move ring-2 ring-dashed ring-gray-500 opacity-90' : (isMessage ? 'cursor-default' : 'cursor-pointer')}
+                    ${!editMode && !isMessage && 'hover:shadow-xl hover:scale-[1.02] active:scale-95'}
                     ${bgClass} ${shadowClass}
                     ${isColorized ? 'ring-1 ring-white/20' : `border ${borderColorClass} hover:bg-dark-surface`}
                 `}
@@ -281,6 +291,8 @@ const WidgetCard = React.forwardRef<HTMLDivElement, WidgetCardProps>(({
                     <WeatherWidget widget={widget} isColorized={isColorized} commands={commands} />
                 ) : isVariable ? (
                     <VariableWidget widget={widget} settings={settings} isEditMode={editMode} />
+                ) : isMessage ? (
+                    <MessageWidget widget={widget} settings={settings} isEditMode={editMode} isColorized={isColorized} />
                 ) : isInfoType ? (
                     <InfoWidget
                         widget={widget}
@@ -297,16 +309,18 @@ const WidgetCard = React.forwardRef<HTMLDivElement, WidgetCardProps>(({
                             <p className="text-xs text-orange-400 leading-snug">{chartError}</p>
                         </div>
                     ) : (
-                        <ChartWidget
-                            widget={widget}
-                            chartData={chartData}
-                            isColorized={isColorized}
-                            period={chartPeriod}
-                            onPeriodChange={setChartPeriod}
-                            customStart={customStart}
-                            customEnd={customEnd}
-                            onCustomChange={(s, e) => { setCustomStart(s); setCustomEnd(e); }}
-                        />
+                        <Suspense fallback={<div className="flex items-center justify-center h-full"><Loader2 size={20} className="animate-spin opacity-50" /></div>}>
+                            <ChartWidget
+                                widget={widget}
+                                chartData={chartData}
+                                isColorized={isColorized}
+                                period={chartPeriod}
+                                onPeriodChange={setChartPeriod}
+                                customStart={customStart}
+                                customEnd={customEnd}
+                                onCustomChange={(s, e) => { setCustomStart(s); setCustomEnd(e); }}
+                            />
+                        </Suspense>
                     )
                 ) : (
                     <ActionWidget
@@ -382,10 +396,11 @@ const areWidgetCardPropsEqual = (prev: WidgetCardProps & React.RefAttributes<HTM
 
     if (ids.length === 0) return true;
 
+    const lookup = (props: WidgetCardProps, id: string) =>
+        props.commandsById ? props.commandsById.get(id) : props.commands.find(c => String(c.id) === id);
+
     for (const id of ids) {
-        const prevCmd = prev.commands.find(c => String(c.id) === id);
-        const nextCmd = next.commands.find(c => String(c.id) === id);
-        if (String(prevCmd?.value) !== String(nextCmd?.value)) return false;
+        if (String(lookup(prev, id)?.value) !== String(lookup(next, id)?.value)) return false;
     }
 
     return true;

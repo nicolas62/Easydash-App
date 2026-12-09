@@ -1,4 +1,5 @@
 import React from 'react';
+import { resetAnalyticsConsent } from '../services/analytics';
 import { Link } from 'react-router-dom';
 import { Scale, ArrowLeft } from 'lucide-react';
 import SEO from './SEO';
@@ -102,8 +103,15 @@ const LegalPage: React.FC = () => {
                     <section>
                         <h2 className="text-xl font-bold text-content-primary mb-3">7. Cookies</h2>
                         <p>
-                            EasyDash utilise le stockage local (localStorage / IndexedDB) nécessaire au fonctionnement de l'application et, uniquement après votre consentement explicite via le bandeau dédié, des cookies de mesure d'audience anonymisée (Google Analytics).
+                            EasyDash utilise le stockage local (localStorage / IndexedDB) nécessaire au fonctionnement de l'application et, uniquement après votre consentement explicite via le bandeau dédié, des cookies de mesure d'audience anonymisée (Google Analytics). Votre choix est conservé 13 mois au maximum.
                         </p>
+                        <button
+                            type="button"
+                            onClick={resetAnalyticsConsent}
+                            className="mt-3 px-4 py-2 text-sm font-medium rounded-lg border border-border bg-input-bg hover:bg-dark-card text-content-primary transition-colors"
+                        >
+                            Gérer mes préférences cookies
+                        </button>
                     </section>
 
                     <section>

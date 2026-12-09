@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { WidgetConfig, AppSettings } from '../types';
 import { getSecretApiKey } from '../services/cryptoService';
+import { resolveCameraUrl } from '../utils/jeedomUrl';
 import { Maximize2, Loader2, VideoOff } from 'lucide-react';
 
 interface CameraWidgetProps {
@@ -9,12 +10,24 @@ interface CameraWidgetProps {
     isColorized: boolean;
 }
 
+const usePageVisible = () => {
+    const [visible, setVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
+    useEffect(() => {
+        const onChange = () => setVisible(!document.hidden);
+        document.addEventListener('visibilitychange', onChange);
+        return () => document.removeEventListener('visibilitychange', onChange);
+    }, []);
+    return visible;
+};
+
 const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
     const [imageUrl, setImageUrl] = useState<string>('');
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState(false);
+    const [errorDetail, setErrorDetail] = useState<string | null>(null);
     const [isFullscreen, setIsFullscreen] = useState(false);
     const [isVisible, setIsVisible] = useState(false);
+    const isPageVisible = usePageVisible();
     const imgRef = useRef<HTMLImageElement>(null);
     const containerRef = useRef<HTMLDivElement>(null);
     const blobUrlRef = useRef<string>('');
@@ -30,6 +43,9 @@ const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
     }, []);
 
     const isSnapshot = (widget.refreshInterval && widget.refreshInterval > 0) || false;
+    const effectiveKey = settings.apiKey || getSecretApiKey();
+    // Only stream / poll while the widget is on screen and the tab is visible
+    const isActive = isVisible && isPageVisible;
 
     // Lazy load: only start streaming when the widget is in the viewport
     useEffect(() => {
@@ -44,7 +60,12 @@ const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
     }, []);
 
     useEffect(() => {
-        if (!isVisible) return;
+        if (!isActive) {
+            // Close an MJPEG stream as soon as it is not displayed (it never ends by itself).
+            // Snapshots keep their last image; polling stops through the cleanup below.
+            if (!isSnapshot) setImageUrl('');
+            return;
+        }
         if (!widget.streamUrl) {
             setError(true);
             setIsLoading(false);
@@ -55,27 +76,12 @@ const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
         let currentController: AbortController | null = null;
         let isCancelled = false;
 
-        const buildUrl = () => {
-            let url = widget.streamUrl!;
-            try {
-                const parsed = new URL(url);
-                if (!['http:', 'https:'].includes(parsed.protocol)) {
-                    throw new Error('Invalid protocol');
-                }
-            } catch {
-                setError(true);
-                return '';
-            }
-            const effectiveKey = settings.apiKey || getSecretApiKey();
-            if (!url.includes('apikey=') && effectiveKey) {
-                url += `${url.includes('?') ? '&' : '?'}apikey=${encodeURIComponent(effectiveKey)}`;
-            }
-            return url;
-        };
+        const targetUrl = resolveCameraUrl(widget.streamUrl, settings.jeedomUrl, effectiveKey);
 
         const updateUrl = async () => {
-            const targetUrl = buildUrl();
             if (!targetUrl) {
+                setError(true);
+                setErrorDetail('URL de caméra invalide');
                 setIsLoading(false);
                 return;
             }
@@ -92,16 +98,21 @@ const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
                         body: JSON.stringify({ url: targetUrl }),
                         signal: currentController.signal,
                     });
-                    if (!response.ok) throw new Error('proxy error');
+                    if (!response.ok) {
+                        const detail = await response.json().catch(() => null);
+                        throw new Error(detail?.error || `HTTP ${response.status}`);
+                    }
                     const blob = await response.blob();
                     if (isCancelled) return;
                     if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
                     blobUrlRef.current = URL.createObjectURL(blob);
                     setImageUrl(blobUrlRef.current);
                     setError(false);
+                    setErrorDetail(null);
                 } catch (e: any) {
                     if (e?.name === 'AbortError' || isCancelled) return;
                     setError(true);
+                    setErrorDetail(e?.message || null);
                 }
                 if (!isCancelled) setIsLoading(false);
                 return;
@@ -127,14 +138,16 @@ const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
             if (currentController) currentController.abort();
             if (intervalId) clearInterval(intervalId);
         };
-    }, [isVisible, widget.streamUrl, widget.refreshInterval, settings.apiKey, settings.useProxy, isSnapshot]);
+    }, [isActive, widget.streamUrl, widget.refreshInterval, settings.jeedomUrl, effectiveKey, settings.useProxy, isSnapshot]);
 
     const handleImageLoad = () => {
         setIsLoading(false);
         setError(false);
+        setErrorDetail(null);
     };
 
     const handleImageError = () => {
+        if (!imageUrl) return;
         setIsLoading(false);
         setError(true);
     };
@@ -169,13 +182,16 @@ const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-content-secondary p-4 z-10 bg-dark-card">
                     <VideoOff size={32} className="mb-2 opacity-50" />
                     <span className="text-xs text-center">Flux indisponible</span>
+                    {errorDetail && (
+                        <span className="text-[10px] text-center opacity-70 mt-1 line-clamp-3">{errorDetail}</span>
+                    )}
                 </div>
             )}
-            
+
             {imageUrl && (
-                <img 
+                <img
                     ref={imgRef}
-                    src={imageUrl} 
+                    src={imageUrl}
                     alt={widget.name}
                     className={`w-full h-full object-cover transition-opacity duration-300 ${isLoading || error ? 'opacity-0' : 'opacity-100'}`}
                     onLoad={handleImageLoad}
@@ -187,7 +203,7 @@ const CameraWidget: React.FC<CameraWidgetProps> = ({ widget, settings }) => {
             {/* Overlay Controls */}
             {!error && (
                 <div className={`absolute top-2 right-2 z-20 transition-opacity duration-200 ${isFullscreen ? 'opacity-0 hover:opacity-100' : ''}`}>
-                    <button 
+                    <button
                         onClick={(e) => { e.stopPropagation(); toggleFullscreen(); }}
                         className="p-1.5 bg-dark-bg/40 hover:bg-dark-bg/60 text-white rounded-full backdrop-blur-md transition-colors"
                         title="Plein écran"

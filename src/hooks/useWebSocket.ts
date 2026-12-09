@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { jeedomWs } from '../services/jeedomWs';
+import { hasSecretApiKey } from '../services/cryptoService';
 import { AppSettings } from '../types';
 
 type CommandUpdateCallback = (updates: Array<{id: string, value: string | number}>) => void;
@@ -15,7 +16,7 @@ export function useWebSocket(
     }, [onCommandUpdate]);
 
     useEffect(() => {
-        if (isSettingsLoaded && settings.jeedomUrl && settings.apiKey && !settings.useDemoMode) {
+        if (isSettingsLoaded && settings.jeedomUrl && (settings.apiKey || hasSecretApiKey()) && !settings.useDemoMode) {
             if (settings.useWebSocket !== false) {
                 jeedomWs.connect(settings);
             } else {

@@ -36,13 +36,17 @@ const SortableWidget = React.memo(({ id, size, isEditMode, children }: SortableW
         wide: 'col-span-2 sm:col-span-3 row-span-1',
     };
 
+    // Drag & drop only exists in edit mode. Outside of it:
+    // - no role="button" aria-disabled wrapper (screen readers announced every widget as a
+    //   disabled button, and the widget itself was reported as not clickable);
+    // - no touch-action: none, so that a swipe starting on a widget scrolls the dashboard.
     return (
         <div
             ref={setNodeRef}
             style={style}
-            {...attributes}
-            {...listeners}
-            className={`${sizeClasses[size] || sizeClasses.small} touch-none`}
+            {...(isEditMode ? attributes : {})}
+            {...(isEditMode ? listeners : {})}
+            className={`${sizeClasses[size] || sizeClasses.small}${isEditMode ? ' touch-none' : ''}`}
         >
             {children}
         </div>

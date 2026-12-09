@@ -44,9 +44,31 @@ const MOCK_SCENARIOS: JeedomScenario[] = [
 const DEFAULT_TIMEOUT_MS = 10_000;
 const LONG_TIMEOUT_MS = 30_000;
 
+export type JeedomErrorKind = 'timeout' | 'network' | 'http' | 'rpc' | 'parse' | 'auth';
+
+/** Typed error so that callers can decide whether a retry through another API is safe. */
+export class JeedomRequestError extends Error {
+    constructor(message: string, public readonly kind: JeedomErrorKind, public readonly status?: number) {
+        super(message);
+        this.name = 'JeedomRequestError';
+    }
+}
+
+/**
+ * Falling back from JSON-RPC to the HTTP API is only safe when the RPC request was
+ * rejected by Jeedom (RPC disabled, unknown method, 4xx). After a timeout or a network
+ * failure the command may already have been executed: retrying would run it twice
+ * (a toggle would switch back, a scenario would start twice).
+ */
+const shouldFallbackToHttp = (err: unknown): boolean => {
+    if (!(err instanceof JeedomRequestError)) return false;
+    if (err.kind === 'rpc' || err.kind === 'parse') return true;
+    return err.kind === 'http' && err.status !== undefined && err.status >= 400 && err.status < 500
+        && err.status !== 408 && err.status !== 429;
+};
+
 /**
  * Wrapper fetch avec AbortController pour éviter les requêtes zombies.
- * Lance une erreur TIMEOUT_ERROR si le délai est dépassé.
  */
 const fetchWithTimeout = (url: string, options: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Response> => {
     const controller = new AbortController();
@@ -73,13 +95,9 @@ const getBaseApiUrl = (settings: AppSettings): string => {
 
     // Remove Query Params (Robustly)
     try {
-        // Check if it's a valid URL first
         const urlObj = new URL(cleanUrl);
-        // Reconstruct without query/hash
-        // Use href logic manually to avoid issues with origin in some envs
         cleanUrl = `${urlObj.protocol}//${urlObj.host}${urlObj.pathname}`;
     } catch (e) {
-        // Fallback if URL parsing fails
         cleanUrl = cleanUrl.split('?')[0].split('#')[0];
     }
 
@@ -102,51 +120,63 @@ const getBaseApiUrl = (settings: AppSettings): string => {
         return `${cleanUrl}/jeeApi.php`;
     }
 
-    // Common case: User put root URL (e.g. http://192.168.1.10 or http://192.168.1.10/jeedom)
-    // We append the standard path
+    // Common case: root URL (e.g. http://192.168.1.10, https://jeedom.example.com or .../jeedom)
     return `${cleanUrl}/core/api/jeeApi.php`;
 };
 
-// --- CACHE FOR WORKING API URL ---
-let cachedValidUrl: string | null = null;
-let cachedSettingsUrl: string | null = null;
+/** Human readable network failure, with the HTTPS-page / HTTP-Jeedom (mixed content) case. */
+const describeNetworkFailure = (baseUrl: string, useProxy: boolean): string => {
+    const pageIsHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    if (!useProxy && pageIsHttps && /^http:\/\//i.test(baseUrl)) {
+        return `ECHEC_RESEAU: EasyDash est ouvert en HTTPS mais Jeedom est en HTTP (${baseUrl}) : le navigateur bloque ce contenu mixte. ` +
+            `Utilisez l'URL HTTPS (externe) de Jeedom, ouvrez EasyDash en HTTP sur votre réseau local, ` +
+            `ou activez le mode Proxy si votre serveur EasyDash est sur le même réseau que Jeedom.`;
+    }
+    return `ECHEC_RESEAU: Impossible de joindre Jeedom (${baseUrl}).
+            1. Le serveur est peut-être inaccessible (port fermé ?).
+            2. Si certificat auto-signé : ouvrez l'URL Jeedom dans un nouvel onglet et acceptez le risque${useProxy ? " (ou démarrez le serveur EasyDash avec ALLOW_INSECURE_TLS=true)" : ''}.
+            3. Vérifiez le CORS dans Jeedom, ou activez le mode Proxy.`;
+};
 
-// Helper to detect local network URLs
-const isLocalUrl = (url: string): boolean => {
+/** Error returned by the EasyDash proxy itself ({ error: "..." }), if any. */
+const readProxyError = async (response: Response): Promise<string | null> => {
     try {
-        const hostname = new URL(url).hostname;
-        return (
-            hostname === 'localhost' ||
-            hostname === '127.0.0.1' ||
-            hostname.startsWith('192.168.') ||
-            hostname.startsWith('10.') ||
-            (hostname.startsWith('172.') && parseInt(hostname.split('.')[1], 10) >= 16 && parseInt(hostname.split('.')[1], 10) <= 31) ||
-            hostname.endsWith('.local')
-        );
-    } catch (e) {
-        return false;
+        const data = await response.clone().json();
+        return typeof data?.error === 'string' ? data.error : null;
+    } catch {
+        return null;
     }
 };
 
-const getUrlToUse = (settings: AppSettings): string => {
-    if (cachedValidUrl && cachedSettingsUrl === settings.jeedomUrl) {
-        return cachedValidUrl;
+const httpError = async (response: Response, useProxy: boolean): Promise<JeedomRequestError> => {
+    const detail = useProxy ? await readProxyError(response) : null;
+    const suffix = detail ? ` — ${detail}` : (response.statusText ? `: ${response.statusText}` : '');
+    if (response.status === 504) {
+        return new JeedomRequestError(`TIMEOUT: Jeedom n'a pas répondu dans les temps${detail ? ` (${detail})` : ''}.`, 'timeout', 504);
     }
-    return getBaseApiUrl(settings);
+    return new JeedomRequestError(`HTTP ${response.status}${suffix}`, 'http', response.status);
 };
 
-const updateCachedUrl = (settings: AppSettings, newUrl: string) => {
-    cachedSettingsUrl = settings.jeedomUrl;
-    cachedValidUrl = newUrl;
-    console.log("API URL corrected and cached:", newUrl);
+const normalizeFetchError = (error: any, baseUrl: string, useProxy: boolean, timeoutMs: number): Error => {
+    if (error instanceof JeedomRequestError) return error;
+    if (error?.name === 'AbortError') {
+        return new JeedomRequestError(`TIMEOUT: Jeedom n'a pas répondu dans les temps (${timeoutMs / 1000}s). Vérifiez que le serveur est accessible.`, 'timeout');
+    }
+    if (error?.message === 'Failed to fetch' || error?.name === 'TypeError' || error?.message?.includes('ECHEC_RESEAU')) {
+        return new JeedomRequestError(describeNetworkFailure(baseUrl, useProxy), 'network');
+    }
+    return error instanceof Error ? error : new Error(String(error));
 };
+
+// Plain-text answers of the HTTP API that are errors, not command values
+const PLAIN_TEXT_ERROR = /^(vous n['’]êtes pas autorisé|you are not (allowed|authorized)|clé api (invalide|non valide)|aucune commande correspondant|no command (found|matching))/i;
 
 /**
  * Executes a Standard HTTP GET call to Jeedom API
  * Retourne le JSON brut sans essayer de l'analyser intelligemment.
  */
 const jeedomApiCall = async (settings: AppSettings, params: Record<string, string>) => {
-    const baseUrl = getUrlToUse(settings);
+    const baseUrl = getBaseApiUrl(settings);
 
     const urlParams = new URLSearchParams();
     urlParams.append('apikey', getEffectiveApiKey(settings));
@@ -154,8 +184,9 @@ const jeedomApiCall = async (settings: AppSettings, params: Record<string, strin
 
     const fetchUrl = `${baseUrl}?${urlParams.toString()}`;
 
+    let response: Response;
     try {
-        const response = settings.useProxy
+        response = settings.useProxy
             ? await fetchWithTimeout('/api/proxy', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -168,66 +199,60 @@ const jeedomApiCall = async (settings: AppSettings, params: Record<string, strin
                 referrerPolicy: 'no-referrer',
                 headers: { 'Accept': 'application/json' }
               });
-
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-        }
-
-        const text = await response.text();
-        if (!text || text.trim() === '') return null;
-
-        const cleanText = text.trim();
-
-        // Gestion spécifique pour le ping qui retourne une string brute
-        if (cleanText === 'pong') return 'pong';
-
-        try {
-            const json = JSON.parse(cleanText);
-            
-            // Check basic Jeedom error
-            if (json.error) {
-                const errMsg = typeof json.error === 'string' ? json.error : (json.error.message || JSON.stringify(json.error));
-                // Parfois "error" est présent mais vide ou null, on ignore
-                if (errMsg && errMsg !== "null") {
-                    throw new Error(`Jeedom Error: ${errMsg}`);
-                }
-            }
-            return json;
-        } catch (e) {
-            // Si le parsing JSON échoue, on vérifie si c'est une requête de type 'cmd' avec un ID.
-            // Dans ce cas, Jeedom peut retourner la valeur brute (ex: "Arrêté", "12.5") qui n'est pas du JSON valide si c'est une string sans quotes.
-            if (params.type === 'cmd' && params.id) {
-                return cleanText;
-            }
-
-            // Gestion spécifique pour les scénarios : Jeedom retourne souvent "ok", "1", "true"
-            // ou d'autres valeurs texte brutes (non-JSON) pour start/stop/activate/deactivate
-            if (params.type === 'scenario') {
-                return { result: cleanText || 'ok' };
-            }
-
-            // Affichage d'un extrait de la réponse pour le debug
-            const snippet = cleanText.length > 100 ? cleanText.substring(0, 100) + '...' : cleanText;
-            throw new Error(`Réponse Jeedom invalide (pas de JSON): ${snippet}`);
-        }
     } catch (error: any) {
-        console.error(`API Fail [${JSON.stringify(params)}]:`, error);
-        if (error.name === 'AbortError') {
-            throw new Error(`TIMEOUT: Jeedom n'a pas répondu dans les temps (${DEFAULT_TIMEOUT_MS / 1000}s). Vérifiez que le serveur est accessible.`);
-        }
-        if (error.message === 'Failed to fetch' || error.name === 'TypeError' || (error.message && error.message.includes('ECHEC_RESEAU'))) {
-            throw new Error(`ECHEC_RESEAU: Impossible de joindre Jeedom (${baseUrl}).
-            1. Le serveur est peut-être inaccessible (Port 443 fermé ?).
-            2. Si certificat auto-signé : Ouvrez l'URL Jeedom dans un nouvel onglet et acceptez le risque.
-            3. Vérifiez le CORS dans Jeedom.`);
-        }
-        throw error;
+        const err = normalizeFetchError(error, baseUrl, settings.useProxy, DEFAULT_TIMEOUT_MS);
+        console.error(`API Fail [${params.type ?? '?'}]:`, err.message);
+        throw err;
     }
+
+    if (!response.ok) throw await httpError(response, settings.useProxy);
+
+    const text = await response.text();
+    if (!text || text.trim() === '') return null;
+    const cleanText = text.trim();
+
+    // Gestion spécifique pour le ping qui retourne une string brute
+    if (cleanText === 'pong') return 'pong';
+
+    let json: any;
+    let isJson = false;
+    try {
+        json = JSON.parse(cleanText);
+        isJson = true;
+    } catch { /* not JSON */ }
+
+    if (isJson) {
+        // Une erreur Jeedom ne doit jamais être prise pour une valeur ou un succès
+        if (json && typeof json === 'object' && json.error) {
+            const errMsg = typeof json.error === 'string' ? json.error : (json.error.message || JSON.stringify(json.error));
+            if (errMsg && errMsg !== "null") {
+                throw new JeedomRequestError(`Jeedom Error: ${errMsg}`, 'rpc');
+            }
+        }
+        return json;
+    }
+
+    if (PLAIN_TEXT_ERROR.test(cleanText)) {
+        throw new JeedomRequestError(`Jeedom Error: ${cleanText.slice(0, 200)}`, 'auth');
+    }
+
+    // Valeur brute d'une commande info (ex: "Arrêté", "12.5")
+    if (params.type === 'cmd' && params.id) {
+        return cleanText;
+    }
+
+    // Scénarios : Jeedom retourne souvent "ok", "1", "true" en texte brut
+    if (params.type === 'scenario') {
+        return { result: cleanText || 'ok' };
+    }
+
+    const snippet = cleanText.length > 100 ? cleanText.substring(0, 100) + '...' : cleanText;
+    throw new JeedomRequestError(`Réponse Jeedom invalide (pas de JSON): ${snippet}`, 'parse');
 };
 
 // --- JSON RPC CALL ---
 const jeedomJsonRpcCall = async (settings: AppSettings, method: string, params: any = {}, timeoutMs = DEFAULT_TIMEOUT_MS) => {
-    const baseUrl = getUrlToUse(settings);
+    const baseUrl = getBaseApiUrl(settings);
 
     const rpcPayload = {
         jsonrpc: "2.0",
@@ -236,8 +261,9 @@ const jeedomJsonRpcCall = async (settings: AppSettings, method: string, params: 
         id: Date.now()
     };
 
+    let response: Response;
     try {
-        const response = settings.useProxy
+        response = settings.useProxy
             ? await fetchWithTimeout('/api/proxy', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -251,40 +277,31 @@ const jeedomJsonRpcCall = async (settings: AppSettings, method: string, params: 
                 headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                 body: JSON.stringify(rpcPayload)
               }, timeoutMs);
-
-        if (!response.ok) {
-            throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-        }
-
-        const json = await response.json();
-        
-        if (json.error) {
-             const errMsg = json.error.message || JSON.stringify(json.error);
-             if (method === 'scenario::all' && errMsg.includes("Vous n'êtes pas autorisé")) {
-                 throw new Error(`AUTH_ERROR_SCENARIO: ${errMsg}`);
-             }
-             throw new Error(`Jeedom RPC Error: ${errMsg}`);
-        }
-
-        return json.result;
-
     } catch (error: any) {
-        if (error.message && error.message.startsWith('AUTH_ERROR_SCENARIO')) {
-             console.warn(`[${method}] Accès refusé aux scénarios (droits insuffisants).`);
-             throw error;
-        }
-        console.error(`RPC Fail [${method}]:`, error);
-        if (error.name === 'AbortError') {
-            throw new Error(`TIMEOUT: Jeedom n'a pas répondu dans les temps (${timeoutMs / 1000}s). Vérifiez que le serveur est accessible.`);
-        }
-        if (error.message === 'Failed to fetch' || error.name === 'TypeError') {
-            throw new Error(`ECHEC_RESEAU: Impossible de joindre Jeedom (${baseUrl}).
-            1. Le serveur est peut-être inaccessible (Port 443 fermé ?).
-            2. Si certificat auto-signé : Ouvrez l'URL Jeedom dans un nouvel onglet et acceptez le risque.
-            3. Vérifiez le CORS dans Jeedom.`);
-        }
-        throw error;
+        const err = normalizeFetchError(error, baseUrl, settings.useProxy, timeoutMs);
+        console.error(`RPC Fail [${method}]:`, err.message);
+        throw err;
     }
+
+    if (!response.ok) throw await httpError(response, settings.useProxy);
+
+    let json: any;
+    try {
+        json = await response.json();
+    } catch {
+        throw new JeedomRequestError(`Réponse JSON-RPC invalide pour ${method}`, 'parse');
+    }
+
+    if (json?.error) {
+        const errMsg = json.error.message || JSON.stringify(json.error);
+        if (method === 'scenario::all' && String(errMsg).includes("Vous n'êtes pas autorisé")) {
+            console.warn(`[${method}] Accès refusé aux scénarios (droits insuffisants).`);
+            throw new JeedomRequestError(`AUTH_ERROR_SCENARIO: ${errMsg}`, 'auth');
+        }
+        throw new JeedomRequestError(`Jeedom RPC Error: ${errMsg}`, 'rpc');
+    }
+
+    return json?.result;
 };
 
 // --- API METHODS ---
@@ -434,20 +451,64 @@ export const fetchJeedomFullData = async (settings: AppSettings): Promise<Jeedom
     }
 };
 
-export const fetchSpecificCommandValues = async (settings: AppSettings, cmdIds: string[]): Promise<Array<{id: string, value: string | number}>> => {
+type CommandValue = { id: string; value: string | number };
+
+const extractCommandValue = (val: any): string | number => {
+    if (val && typeof val === 'object') {
+        if (val.value !== undefined) return val.value;
+        if (val.result !== undefined) return val.result;
+        return JSON.stringify(val);
+    }
+    return val;
+};
+
+// null = unknown yet, true/false once detected (JSON-RPC cmd::execCmd with an array of ids)
+let batchExecSupported: boolean | null = null;
+const BATCH_SIZE = 50;
+
+/**
+ * Reads many info commands in a single JSON-RPC request (`cmd::execCmd` accepts an array of
+ * ids on Jeedom 4.x). Returns null when the batch form is not usable, so that the caller
+ * falls back to one request per command.
+ */
+const fetchValuesBatch = async (settings: AppSettings, ids: string[]): Promise<{ values: CommandValue[]; rpcRejected: boolean } | null> => {
+    if (batchExecSupported === false || ids.length < 2) return null;
+    try {
+        const result = await jeedomJsonRpcCall(settings, 'cmd::execCmd', { id: ids });
+        if (!result || typeof result !== 'object' || Array.isArray(result)) {
+            batchExecSupported = false;
+            return null;
+        }
+        const values: CommandValue[] = [];
+        for (const id of ids) {
+            if (Object.prototype.hasOwnProperty.call(result, id)) {
+                values.push({ id, value: extractCommandValue(result[id]) });
+            }
+        }
+        if (values.length === 0) {
+            batchExecSupported = false;
+            return null;
+        }
+        batchExecSupported = true;
+        return { values, rpcRejected: false };
+    } catch (e) {
+        if (e instanceof JeedomRequestError && (e.kind === 'timeout' || e.kind === 'network')) throw e;
+        // RPC error: an unknown id makes the whole batch fail, or the batch form is not supported
+        return { values: [], rpcRejected: true };
+    }
+};
+
+export const fetchSpecificCommandValues = async (settings: AppSettings, cmdIds: string[]): Promise<CommandValue[]> => {
     if (cmdIds.length === 0) return [];
     if (settings.useDemoMode) {
         return cmdIds.map(id => ({ id, value: Math.floor(Math.random() * 100) }));
     }
 
-    const fetchOne = async (id: string): Promise<{id: string, value: string | number} | null> => {
+    const fetchOne = async (id: string): Promise<CommandValue | null> => {
         try {
-            let val = await jeedomJsonRpcCall(settings, 'cmd::execCmd', { id });
-            if (val && typeof val === 'object') {
-                val = val.value !== undefined ? val.value : (val.result !== undefined ? val.result : JSON.stringify(val));
-            }
-            return { id, value: val };
-        } catch {
+            return { id, value: extractCommandValue(await jeedomJsonRpcCall(settings, 'cmd::execCmd', { id })) };
+        } catch (e) {
+            if (!shouldFallbackToHttp(e)) return null;
             try {
                 let val = await jeedomApiCall(settings, { type: 'cmd', id });
                 if (val && typeof val === 'object') {
@@ -460,14 +521,34 @@ export const fetchSpecificCommandValues = async (settings: AppSettings, cmdIds: 
         }
     };
 
-    // Limite la concurrence à 3 requêtes simultanées pour éviter les ban IP
-    const CHUNK = 3;
-    const results: Array<{id: string, value: string | number} | null> = [];
-    for (let i = 0; i < cmdIds.length; i += CHUNK) {
-        const chunk = await Promise.all(cmdIds.slice(i, i + CHUNK).map(fetchOne));
-        results.push(...chunk);
+    const results: CommandValue[] = [];
+    try {
+        for (let i = 0; i < cmdIds.length; i += BATCH_SIZE) {
+            const chunkIds = cmdIds.slice(i, i + BATCH_SIZE);
+            const batch = await fetchValuesBatch(settings, chunkIds);
+            if (batch) results.push(...batch.values);
+
+            const found = new Set(batch?.values.map(v => v.id) ?? []);
+            const missing = chunkIds.filter(id => !found.has(id));
+
+            // Limite la concurrence à 3 requêtes simultanées pour éviter les bans IP
+            const CHUNK = 3;
+            let individualOk = 0;
+            for (let j = 0; j < missing.length; j += CHUNK) {
+                const chunk = (await Promise.all(missing.slice(j, j + CHUNK).map(fetchOne)))
+                    .filter((r): r is CommandValue => r !== null);
+                individualOk += chunk.length;
+                results.push(...chunk);
+            }
+            // Batch refused but every command readable one by one → the batch form is unsupported
+            if (batch?.rpcRejected && missing.length > 0 && individualOk === missing.length) {
+                batchExecSupported = false;
+            }
+        }
+    } catch (e) {
+        console.warn('[refresh] Jeedom injoignable :', (e as Error).message);
     }
-    return results.filter(r => r !== null) as Array<{id: string, value: string | number}>;
+    return results;
 };
 
 export const executeJeedomCommand = async (settings: AppSettings, cmdId: string, options: any = {}): Promise<void> => {
@@ -489,20 +570,60 @@ export const executeJeedomCommand = async (settings: AppSettings, cmdId: string,
         }
         await jeedomJsonRpcCall(settings, 'cmd::execCmd', params);
     } catch (e) {
-        console.warn("RPC failed, trying HTTP API for command execution...");
-        const params: Record<string, string> = { 
-            type: 'cmd', 
-            id: cmdId 
+        // No retry after a timeout / network error: the command may already have run
+        if (!shouldFallbackToHttp(e)) throw e;
+        console.warn("RPC refusé, tentative via l'API HTTP pour l'exécution de la commande...");
+        const params: Record<string, string> = {
+            type: 'cmd',
+            id: cmdId
         };
 
         if (options.value !== undefined) {
             params.slider = String(options.value);
             params.title = String(options.value);
             params.message = String(options.value);
-            params.color = String(options.value); 
+            params.color = String(options.value);
         }
 
         await jeedomApiCall(settings, params);
+    }
+};
+
+/**
+ * True when JSON-RPC itself could not be used (access refused, unknown method, unreadable answer, HTTP 4xx).
+ * An error raised by the command (for instance « Aucune enceinte cible ») is not one: it must reach the user.
+ */
+const isRpcUnavailable = (err: unknown): boolean => {
+    if (!(err instanceof JeedomRequestError)) return false;
+    if (err.kind === 'rpc') {
+        return /n['’]êtes pas autorisé|not (allowed|authorized)|aucune méthode correspondante|method not found/i.test(err.message);
+    }
+    return shouldFallbackToHttp(err);
+};
+
+/**
+ * Executes an action/message command (for instance « Dire » of the Annonces Cast plugin) with a distinct title
+ * (options) and message (text). Unlike executeJeedomCommand, the text is not copied into every field: a number in
+ * the text would otherwise become a volume in the title.
+ * The HTTP API is only used when JSON-RPC is unavailable: an error raised by the command is thrown as is, without
+ * a second try (the HTTP API would return it as a plain value, i.e. as a success).
+ */
+export const executeJeedomMessage = async (settings: AppSettings, cmdId: string, message: string, title = ''): Promise<void> => {
+    if (settings.useDemoMode) return;
+    if (!cmdId || String(cmdId).trim() === '') {
+        throw new Error('Aucun destinataire : modifiez le widget.');
+    }
+    try {
+        await jeedomJsonRpcCall(settings, 'cmd::execCmd', { id: String(cmdId), options: { title, message } });
+        return;
+    } catch (e) {
+        if (!isRpcUnavailable(e)) throw e;
+        console.warn("JSON-RPC indisponible, envoi du message via l'API HTTP...");
+    }
+    const answer = await jeedomApiCall(settings, { type: 'cmd', id: String(cmdId), title, message });
+    // An action command returns nothing: a text in return is the message of an error raised by the command.
+    if (typeof answer === 'string' && answer.trim() !== '') {
+        throw new JeedomRequestError(`Jeedom Error: ${answer.trim().slice(0, 300)}`, 'rpc');
     }
 };
 
@@ -566,10 +687,7 @@ export const fetchJeedomScenarios = async (settings: AppSettings): Promise<Jeedo
         // Use JSON RPC 'scenario::all'
         const result = await jeedomJsonRpcCall(settings, 'scenario::all');
         
-        console.log("Raw Scenario RPC Result:", result);
-
         const list = normalizeList(result);
-        console.log("Normalized Scenarios:", list);
 
         const filtered = list
             .filter((s: any) => s && (s.id !== undefined && s.id !== null) && s.name)
@@ -584,8 +702,6 @@ export const fetchJeedomScenarios = async (settings: AppSettings): Promise<Jeedo
                 object_id: s.object_id,
                 isVisible: s.isVisible
             }));
-            
-        console.log("Final Filtered Scenarios:", filtered);
         return filtered;
     } catch (e: any) {
         if (e.message && e.message.startsWith('AUTH_ERROR_SCENARIO')) {
@@ -614,30 +730,29 @@ const executeScenarioAction = async (
     try {
         const rpcParams: Record<string, string> = { id: scenarioId, state: rpcState };
         if (tags) rpcParams.tags = tags;
-        console.log(`[scenario] RPC attempt: scenario::changeState id=${scenarioId} state=${rpcState}`);
         await jeedomJsonRpcCall(settings, 'scenario::changeState', rpcParams);
-        console.log(`[scenario] RPC success: state=${rpcState}`);
         return; // succès → on sort
     } catch (e: any) {
         rpcError = e;
         console.warn(`[scenario] RPC failed (state=${rpcState}):`, e?.message || e);
     }
 
+    // Pas de second essai après un timeout / une coupure : le scénario a pu être lancé
+    if (!shouldFallbackToHttp(rpcError)) {
+        if (rpcError instanceof JeedomRequestError && (rpcError.kind === 'network' || rpcError.kind === 'timeout')) {
+            throw new Error(`Impossible de joindre Jeedom. Vérifiez la connexion réseau (l'action a peut-être été exécutée).`);
+        }
+        throw rpcError;
+    }
+
     // Tentative 2 : HTTP API fallback
     try {
-        console.log(`[scenario] HTTP fallback attempt: type=scenario id=${scenarioId} action=${httpAction}`);
         const httpParams: Record<string, string> = { type: 'scenario', id: scenarioId, action: httpAction };
         if (tags) httpParams.tags = tags;
-        const result = await jeedomApiCall(settings, httpParams);
-        console.log(`[scenario] HTTP fallback success:`, result);
+        await jeedomApiCall(settings, httpParams);
         return; // succès → on sort
     } catch (e: any) {
         console.error(`[scenario] HTTP fallback also failed (action=${httpAction}):`, e?.message || e);
-        // Les deux méthodes ont échoué → on remonte une erreur claire
-        const isNetworkError = (err: any) => err?.message?.includes('ECHEC_RESEAU') || err?.name === 'TypeError';
-        if (isNetworkError(rpcError) || isNetworkError(e)) {
-            throw new Error(`Impossible de joindre Jeedom. Vérifiez la connexion réseau et les paramètres CORS.`);
-        }
         throw new Error(`Echec action scénario. RPC: ${rpcError?.message || '?'} | HTTP: ${e?.message || '?'}`);
     }
 };
@@ -666,12 +781,14 @@ export const toggleScenarioState = async (settings: AppSettings, scenarioId: str
 export const getJeedomHistory = async (settings: AppSettings, commandId: string, startTime: string, endTime: string): Promise<any[]> => {
     if (settings.useDemoMode) {
         // Mock data for demo
-        const data = [];
+        const data: { datetime: string; value: number }[] = [];
         const end = new Date();
         const start = new Date(end.getTime() - 24 * 60 * 60 * 1000); // 24h
+        const pad = (n: number) => String(n).padStart(2, '0');
         for (let d = new Date(start); d <= end; d.setHours(d.getHours() + 1)) {
             data.push({
-                datetime: d.toISOString().slice(0, 19).replace('T', ' '),
+                // Local time, like Jeedom
+                datetime: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`,
                 value: Math.floor(Math.random() * 30) + 10
             });
         }

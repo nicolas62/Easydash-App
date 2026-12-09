@@ -13,7 +13,7 @@ interface SEOProps {
 const DEFAULT_TITLE       = "EasyDash - Le Dashboard Fluide et Moderne pour Jeedom";
 const DEFAULT_DESCRIPTION = "Transformez votre domotique avec EasyDash : l'interface personnalisable pour Jeedom. Créez des tableaux de bord design, des widgets intelligents et pilotez votre maison facilement depuis une tablette ou un smartphone.";
 const DEFAULT_KEYWORDS    = "dashboard Jeedom, interface domotique, tablette domotique, tablette murale Jeedom, design Jeedom, widget domotique, EasyDash, smart home, maison connectée, dashboard domotique, alternative Jeedom, configurer dashboard jeedom tablette";
-const DEFAULT_IMAGE       = "https://easydash.fr/logo.png";
+const DEFAULT_IMAGE       = "https://easydash.fr/og-image.jpg";
 const DEFAULT_URL         = "https://easydash.fr";
 
 const DEFAULT_STRUCTURED_DATA = {

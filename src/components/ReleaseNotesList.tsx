@@ -3,6 +3,20 @@ import { GitCommit, CheckCircle2, AlertCircle, Sparkles } from 'lucide-react';
 
 const releases = [
     {
+        version: "1.1.0",
+        date: "9 Décembre 2026",
+        features: [
+            { type: 'new', text: "Widget « Envoi de message » : envoie un texte à une commande message de Jeedom (typiquement « Dire » du plugin Annonces Cast pour faire parler une enceinte), avec plusieurs destinataires au choix, un bouton « Urgent » et un volume fixe optionnel." },
+            { type: 'new', text: "Accès en HTTP sur le réseau local : EasyDash fonctionne désormais aussi ouvert en http://ip:3000 (création de dashboards et de widgets, enregistrement de la clé API, code PIN), avec un avertissement dans les réglages. Les URL de caméra relatives (/plugins/camera/…) suivent l'URL Jeedom de chaque appareil, locale ou externe." },
+            { type: 'fix', text: "Alertes : plus de plantage à la première notification sur Android et iOS, règles créées ou désactivées prises en compte sans recharger, notifications push envoyées dès le démarrage." },
+            { type: 'fix', text: "Données Jeedom : plus de rechargement complet à chaque déplacement de widget ou changement de thème, valeurs temps réel conservées, lecture des valeurs groupée en une seule requête, plus de double exécution d'une commande après un timeout." },
+            { type: 'fix', text: "Graphiques : la dernière heure manquait (fuseau horaire) ; agrégation journalière et dates corrigées, y compris sur Safari." },
+            { type: 'improvement', text: "Sécurité : proxy Jeedom/caméra renforcé (anti-SSRF, taille et durée plafonnées), notifications push cloisonnées par foyer, clé API jamais envoyée à une caméra tierce, Google Drive sans script tiers au démarrage, retrait possible du consentement aux cookies." },
+            { type: 'improvement', text: "Performances : modales et graphiques chargés à la demande, images et icônes optimisées (logo de 6,3 Mo remplacé), reconnexion WebSocket immédiate, défilement tactile rétabli sur les widgets." },
+            { type: 'fix', text: "Dépendances : react-router 7.18.7, terser 5.51.4 et minimatch 11.0.12 (alertes Dependabot #60 à #65) ; Firebase, inutilisé, retiré — 0 vulnérabilité." },
+        ]
+    },
+    {
         version: "1.0.2",
         date: "16 Novembre 2026",
         features: [

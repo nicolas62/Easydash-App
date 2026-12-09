@@ -7,7 +7,7 @@ export interface WidgetConfig {
   id: string;
   dashboardId: string;
   name: string;
-  type: 'info' | 'action' | 'toggle' | 'slider' | 'scenario' | 'chart' | 'camera' | 'thermostat' | 'weather' | 'alarm' | 'shutter' | 'variable';
+  type: 'info' | 'action' | 'toggle' | 'slider' | 'scenario' | 'chart' | 'camera' | 'thermostat' | 'weather' | 'alarm' | 'shutter' | 'variable' | 'message';
   category?: WidgetCategory; // New field for filtering
   isFavorite?: boolean; // New field for Home/Favorites display
   historyPeriod?: '24h' | '7d' | '30d' | 'custom'; // For chart widgets
@@ -62,6 +62,11 @@ export interface WidgetConfig {
   variableAllowEdit?: boolean;    // Show an edit input to write the variable
   variablePollInterval?: number;  // Polling interval in seconds (default: 60)
 
+  // Message specific (commande action de sous-type message, typiquement « Dire » du plugin Annonces Cast)
+  messageTargets?: MessageTarget[]; // destinataires proposés ; le premier est choisi par défaut
+  messageAllowUrgent?: boolean;     // affiche la case « Urgent » (option « urgent » d'Annonces Cast) ; vrai si absent
+  messageVolume?: number;           // volume fixe (0-100) des annonces ; absent = volume habituel
+
   // Display options
   showElapsedTime?: boolean;      // Show time since last value update on info/action/toggle/slider
 
@@ -78,6 +83,13 @@ export interface WidgetConfig {
   color: string;
   borderColor?: string; // Custom border color
   size: 'small' | 'medium' | 'large' | 'wide';
+}
+
+/** Destinataire d'un widget Message : une commande action/message et le libellé affiché sur sa pastille. */
+export interface MessageTarget {
+  cmdId: string;
+  label: string;
+  eqType?: string; // plugin de la commande (« annoncecast » : les options Urgent et Volume lui sont envoyées)
 }
 
 export interface Dashboard {

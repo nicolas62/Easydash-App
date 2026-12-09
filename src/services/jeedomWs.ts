@@ -13,6 +13,7 @@ class JeedomWebSocketService {
     private static instance: JeedomWebSocketService;
     private ws: WebSocket | null = null;
     private settings: AppSettings | null = null;
+    private connectedApiKey: string = '';
     private subscribers: Map<string, Set<JeedomEventCallback>> = new Map();
     private statusSubscribers: Set<StatusCallback> = new Set();
     private currentStatus: ConnectionStatus = 'CLOSED';
@@ -24,7 +25,43 @@ class JeedomWebSocketService {
     private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
     private lastMessageTime = 0;
 
-    private constructor() {}
+    private constructor() {
+        if (typeof window === 'undefined') return;
+        // Reconnect right away when the network or the tab comes back (tablets, phones in
+        // standby) instead of waiting for the exponential backoff (up to 60 s).
+        window.addEventListener('online', () => this.reconnectNow());
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') this.reconnectNow();
+        });
+    }
+
+    private reconnectNow() {
+        if (!this.settings) return;
+        const ws = this.ws;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            // Connection survived the standby? If nothing was received for too long it is a zombie.
+            if (Date.now() - this.lastMessageTime <= HEARTBEAT_TIMEOUT_MS) return;
+            ws.onclose = null;
+            ws.onerror = null;
+            ws.close();
+            this.ws = null;
+            this.stopHeartbeat();
+            this.setStatus('CLOSED');
+        } else if (ws && ws.readyState === WebSocket.CONNECTING) {
+            return;
+        } else if (!this.reconnectTimeout) {
+            // No reconnection pending → the socket was closed on purpose (disconnect())
+            return;
+        }
+        if (this.reconnectTimeout) {
+            clearTimeout(this.reconnectTimeout);
+            this.reconnectTimeout = null;
+        }
+        this.isConnecting = false;
+        this.reconnectAttempts = 0;
+        this.currentAttempt = 'A';
+        this.initConnection();
+    }
 
     public static getInstance(): JeedomWebSocketService {
         if (!JeedomWebSocketService.instance) {
@@ -57,10 +94,11 @@ class JeedomWebSocketService {
     }
 
     public connect(settings: AppSettings) {
+        const effectiveKey = settings.apiKey || getSecretApiKey();
         // If settings haven't changed and we are connected or connecting, do nothing
         if (this.settings && 
             this.settings.jeedomUrl === settings.jeedomUrl && 
-            this.settings.apiKey === settings.apiKey &&
+            this.connectedApiKey === effectiveKey &&
             (this.ws?.readyState === WebSocket.OPEN || this.ws?.readyState === WebSocket.CONNECTING)) {
             return;
         }
@@ -68,6 +106,7 @@ class JeedomWebSocketService {
         this.disconnect();
 
         this.settings = settings;
+        this.connectedApiKey = effectiveKey;
         this.reconnectAttempts = 0;
         this.currentAttempt = 'A';
         this.initConnection();

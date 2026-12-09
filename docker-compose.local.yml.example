@@ -17,6 +17,8 @@ services:
       - VAPID_PUBLIC_KEY=${VAPID_PUBLIC_KEY}
       - VAPID_PRIVATE_KEY=${VAPID_PRIVATE_KEY}
       - VAPID_SUBJECT=${VAPID_SUBJECT:-mailto:admin@easydash.local}
+      # Jeedom en HTTPS avec certificat auto-signé : true (proxy Jeedom/caméra uniquement)
+      - ALLOW_INSECURE_TLS=${ALLOW_INSECURE_TLS:-false}
 
 volumes:
   easydash_push_data:

@@ -6,7 +6,7 @@
 
 **Le dashboard moderne et personnalisable pour votre box Jeedom**
 
-[![Version](https://img.shields.io/badge/version-1.0.2-brightgreen?style=flat-square)](https://github.com/nicolas62/Easydash-App/releases)
+[![Version](https://img.shields.io/badge/version-1.1.0-brightgreen?style=flat-square)](https://github.com/nicolas62/Easydash-App/releases)
 [![Docker](https://img.shields.io/badge/Docker-ghcr.io-blue?style=flat-square&logo=docker)](https://github.com/nicolas62/Easydash-App/pkgs/container/easydash-app)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react)](https://react.dev)
@@ -41,7 +41,7 @@ EasyDash est une interface domotique **moderne, réactive et entièrement person
 | **Thermostat** | Température actuelle, consigne, indicateur chauffe/clim |
 | **Caméra** | Flux vidéo ou snapshot MJPEG/HTTP |
 | **Météo** | Prévisions météo intégrées |
-| **Alarme** | Activation/désactivation d'alarme avec code PIN sécurisé (SHA-256), card rouge quand armée |
+| **Alarme** | Activation/désactivation d'alarme avec code PIN haché (PBKDF2-SHA-256), card rouge quand armée |
 | **Volet / Portail** | Boutons Ouvrir / Stop / Fermer, affichage de position en temps réel, curseur de positionnement optionnel |
 | **Variable** | Lecture et écriture d'une variable de scénario Jeedom (`#maVariable#`), polling configurable, édition inline optionnelle |
 
@@ -60,6 +60,7 @@ EasyDash est une interface domotique **moderne, réactive et entièrement person
 ### Connexion Jeedom
 
 - **API REST** — connexion standard par clé API
+- **Accès local ou externe** — Jeedom en local (`http://192.168.x.x`) ou à distance (`https://…`), au choix de chaque appareil
 - **WebSocket (JSON-RPC)** — mises à jour temps réel sans polling agressif
 - **Mode Proxy** — résout les erreurs CORS quand EasyDash est sur un domaine différent de Jeedom
 - **Backoff automatique** — protection anti-bannissement IP (gestion des erreurs consécutives)
@@ -70,7 +71,8 @@ EasyDash est une interface domotique **moderne, réactive et entièrement person
 - **Web Push API** — notifications push sur mobile/desktop même application fermée
 - **Clés VAPID** — authentification sécurisée entre le serveur et les navigateurs
 - **Gestion multi-appareils** — abonnez plusieurs appareils indépendamment
-- **Intégré au système d'alertes** — une alerte déclenchée notifie tous les appareils abonnés
+- **Foyers isolés** — les appareils configurés avec la même clé API Jeedom (en local comme en externe) reçoivent les mêmes alertes ; sur un serveur partagé, chaque foyer ne voit que ses propres appareils
+- **Intégré au système d'alertes** — une alerte déclenchée notifie tous les appareils abonnés du foyer
 
 ### Système d'alertes
 
@@ -84,11 +86,12 @@ EasyDash est une interface domotique **moderne, réactive et entièrement person
 ### Sécurité
 
 - **PIN admin PBKDF2-SHA-256** — protège le mode édition et les paramètres (min. 6 caractères, anti-bruteforce 5 tentatives / 5 min)
-- **Code PIN alarme PBKDF2-SHA-256** — le code de désactivation n'est jamais stocké en clair (sel aléatoire, 100 000 itérations)
+- **Code PIN alarme PBKDF2-SHA-256** — le code de désactivation n'est jamais stocké en clair (sel aléatoire). Il s'agit d'un verrou d'interface : la sécurité de l'alarme reste assurée par Jeedom
 - **En-têtes HTTP** — CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy sur toutes les réponses
-- **Proxy caméra sécurisé** — prévention SSRF, validation d'URL, restriction aux protocoles HTTP/HTTPS
-- **Clé API chiffrée** — AES-GCM en localStorage, jamais exposée en clair
-- **TLS conditionnel** — connexion sécurisée si votre Jeedom est en HTTPS
+- **Proxy Jeedom / caméra protégé** — anti-SSRF (métadonnées cloud bloquées sous toutes leurs formes, vérification à la connexion), limité à l'API Jeedom, taille et durée des réponses plafonnées, réseaux privés bloquables sur une instance publique
+- **Clé API chiffrée** — AES-GCM (clé non extractible en IndexedDB) en HTTPS ; en HTTP local, le navigateur interdit le chiffrement et l'interface le signale
+- **Clé API jamais envoyée à un tiers** — ajoutée uniquement aux URL servies par Jeedom (caméras comprises)
+- **TLS** — vérification des certificats ; acceptation des certificats auto-signés limitée au proxy (`ALLOW_INSECURE_TLS`)
 
 ### Interface & Expérience
 
@@ -150,6 +153,34 @@ docker-compose up -d
 
 Accès : `http://votre-ip:3000`
 
+### Accès en local (HTTP) ou à distance (HTTPS)
+
+EasyDash fonctionne dans les deux cas, avec un Jeedom local (`http://192.168.x.x`) comme externe (`https://…`) :
+
+| | EasyDash en HTTP (`http://ip:3000`) | EasyDash en HTTPS (reverse proxy) |
+|---|---|---|
+| Dashboards, widgets, alertes in-app | ✅ | ✅ |
+| Jeedom local en HTTP | ✅ direct ou Proxy | ✅ via le mode Proxy uniquement (le navigateur bloque le contenu mixte) |
+| Jeedom externe en HTTPS | ✅ | ✅ |
+| Clé API chiffrée sur l'appareil | ❌ (conservée sans chiffrement, signalé dans les réglages) | ✅ |
+| Notifications push, installation PWA, hors-ligne | ❌ (exigent HTTPS) | ✅ |
+
+Les appareils en HTTP envoient quand même leurs alertes push aux appareils abonnés en HTTPS du même foyer (même serveur EasyDash, même clé API Jeedom).
+
+### Variables d'environnement du serveur
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` / `VAPID_SUBJECT` | — | Active les notifications push |
+| `PUSH_SECRET` | aléatoire | Jeton serveur stable entre les redémarrages |
+| `ALLOW_INSECURE_TLS` | `false` | Accepte le certificat auto-signé d'un Jeedom en HTTPS (proxy uniquement) |
+| `PROXY_BLOCK_PRIVATE_NETWORKS` | `false` | **Instance publique uniquement** : refuse de relayer vers les réseaux privés. Laissez `false` si EasyDash doit joindre un Jeedom local |
+| `TRUST_PROXY` | `loopback, linklocal, uniquelocal` | Proxys de confiance pour l'IP client (limitation de débit) |
+| `ALLOWED_ORIGINS` | — | Origines supplémentaires autorisées si votre reverse proxy réécrit l'en-tête Host |
+| `PROXY_RATE_LIMIT_PER_MIN`, `PROXY_MAX_RESPONSE_MB`, `CAMERA_MAX_RESPONSE_MB` | 1200, 20, 10 | Limites du proxy |
+
+Voir `.env.example` pour la liste complète.
+
 ### Générer les clés VAPID
 
 Les clés VAPID sont nécessaires pour activer les notifications push. Générez-les une seule fois :
@@ -176,21 +207,35 @@ cd Easydash-App
 # Installer les dépendances
 npm install
 
-# Lancer en développement
+# Lancer en développement (Express + Vite)
 npm run dev
 ```
 
-Accès : `http://localhost:5173`
+Accès : `http://localhost:3000`
 
 ### Variables d'environnement (optionnel)
 
-Créez un fichier `.env.local` pour activer les push notifications en dev :
+Copiez `.env.example` en `.env` pour activer les push notifications en dev :
 
 ```env
-VITE_VAPID_PUBLIC_KEY=votre_cle_publique
+VAPID_PUBLIC_KEY=votre_cle_publique
 VAPID_PRIVATE_KEY=votre_cle_privee
 VAPID_SUBJECT=mailto:contact@exemple.fr
 ```
+
+### Vérifications
+
+```bash
+npm run lint       # typage TypeScript
+npm test           # tests unitaires et d'intégration (Vitest) : logique, hooks, services, serveur HTTP
+npm run build
+npm run test:e2e   # tests navigateur (Playwright) sur le build : contexte sécurisé ET HTTP sur le réseau local
+npm run test:docker  # build et test de l'image Docker (Docker requis)
+```
+
+Les tests navigateur utilisent Chromium (`npx playwright install chromium`) ou un navigateur installé
+(`PW_CHANNEL=msedge npm run test:e2e`). La CI exécute les trois suites à chaque pull request et avant
+toute publication de l'image.
 
 ### Build de production
 
@@ -211,7 +256,7 @@ Dans les réglages, renseignez :
 
 | Champ | Description |
 |---|---|
-| **URL Jeedom** | Adresse de votre box (ex: `http://192.168.1.10`) |
+| **URL Jeedom** | Adresse de votre box, locale (ex: `http://192.168.1.10`) ou externe (ex: `https://jeedom.mondomaine.fr`) |
 | **Clé API** | Clé API Jeedom (Réglages → Système → Configuration → API) |
 | **WebSocket** | Activez pour les mises à jour temps réel |
 | **Mode Proxy** | Activez si EasyDash est sur un domaine différent de Jeedom (résout CORS) |
@@ -229,9 +274,13 @@ Le widget Alarme permet de piloter une alarme Jeedom avec protection par code PI
 | **Commande Désactiver** | ID de la commande action pour désarmer l'alarme |
 | **Commande État** *(optionnel)* | ID de la commande info pour lire l'état réel |
 | **Valeur = armé** | Valeur retournée par la commande État quand armée (défaut : `1`) |
-| **Code PIN** | Code de désactivation — stocké uniquement sous forme de hash SHA-256, jamais en clair |
+| **Code PIN** | Code de désactivation (6 caractères min.) — stocké uniquement sous forme de hash PBKDF2-SHA-256 salé, jamais en clair |
 
 Quand l'alarme est armée, la card devient **rouge**. Cliquer sur "Désactiver" demande le code PIN avant d'exécuter la commande.
+
+> Le code PIN est un verrou d'interface : il empêche une désactivation accidentelle depuis le dashboard, mais ne remplace pas la protection de l'alarme côté Jeedom.
+
+Pour les caméras, une URL commençant par `/` (ex: `/plugins/camera/core/php/snapshot.php?id=1`) est résolue avec l'URL Jeedom de chaque appareil : le même widget fonctionne en local et à distance.
 
 ---
 
@@ -260,15 +309,24 @@ Le widget Volet / Portail permet de piloter un volet roulant, une porte de garag
 | **@dnd-kit** | Glisser-déposer |
 | **Express 5** | Serveur Node.js + route proxy |
 | **web-push** | Envoi de notifications push (VAPID) |
-| **Firebase** | Authentification (optionnel) |
 | **vite-plugin-pwa** | Support PWA + Service Worker |
-| **Web Crypto API** | Hachage SHA-256 du code PIN alarme |
-| **Docker** + **ghcr.io** | Déploiement containerisé |
-| **GitHub Actions** | CI/CD (build + push automatique) |
+| **Web Crypto API** | Chiffrement AES-GCM de la clé API, PBKDF2 des codes PIN (repli JS en HTTP local) |
+| **Vitest** | Tests unitaires |
+| **Docker** + **ghcr.io** | Déploiement containerisé (utilisateur non-root, healthcheck) |
+| **GitHub Actions** | CI (typage, tests, build, audit) puis publication de l'image et de la release |
 
 ---
 
 ## Historique des versions
+
+### v1.1.0 — 9 Décembre 2026
+- Nouveauté — **Widget « Envoi de message »** : envoi d'un texte à une commande message de Jeedom (typiquement « Dire » du plugin Annonces Cast pour faire parler une enceinte), plusieurs destinataires au choix, bouton « Urgent », volume fixe optionnel, retour « Envoyé à … » ou erreur de Jeedom sur le widget.
+- Nouveauté — **Accès local (HTTP) ou distant (HTTPS)** : EasyDash fonctionne désormais aussi ouvert en HTTP sur le réseau local (`http://ip:3000`) : ajout de dashboards/widgets, enregistrement de la clé API et code PIN n'y fonctionnaient pas ; avertissement clair dans les réglages. Les URL de caméra relatives (`/plugins/camera/…`) suivent l'URL Jeedom de chaque appareil.
+- Sécurité — **Proxy Jeedom / caméra** : protection anti-SSRF renforcée (métadonnées cloud bloquées sous toutes leurs formes, vérification à la connexion), proxy limité à l'API Jeedom, taille et durée des réponses plafonnées, option `PROXY_BLOCK_PRIVATE_NETWORKS` pour les instances publiques ; `ALLOW_INSECURE_TLS` limité au proxy.
+- Sécurité — **Notifications push** : deux appareils du même navigateur ne s'écrasent plus, appareils et alertes cloisonnés par foyer, migration automatique des anciens abonnements. La clé API n'est plus jamais envoyée à une caméra ou un service tiers.
+- Sécurité — **Dépendances** : react-router 7.18.7, terser 5.51.4, minimatch 11.0.12 (alertes Dependabot #60 à #65) ; Firebase (inutilisé) retiré, ce qui élimine websocket-driver (critique) ; image Docker sans root, limitée aux dépendances serveur, avec healthcheck.
+- Correctifs — **Alertes, données & graphiques** : plus de plantage à la première notification sur Android / iOS, règles prises en compte sans recharger, plus de rechargement complet de Jeedom à chaque déplacement de widget, plus de double exécution d'une commande après un timeout, dernière heure des graphiques rétablie.
+- Performances & qualité — modales et graphiques chargés à la demande, logo de 6,3 Mo remplacé par des images optimisées, reconnexion WebSocket immédiate, défilement tactile rétabli sur les widgets ; tests automatisés (unitaires, intégration, navigateur en HTTPS et en HTTP local, image Docker) exécutés avant chaque publication.
 
 ### v1.0.2 — 16 Novembre 2026
 - Correctifs — **Météo, Volet & Alarme** : chargement initial et rafraîchissement complet en polling HTTP / WebSocket, correction de l'affichage `undefined` / `NaN°` sur la météo, et déverrouillage automatique du PIN alarme après 30 s.

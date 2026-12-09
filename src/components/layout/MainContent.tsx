@@ -10,7 +10,7 @@ import WidgetErrorBoundary from '../WidgetErrorBoundary';
 import { JeedomCommand } from '../../types';
 
 interface MainContentProps {
-  mainRef: RefObject<HTMLElement>;
+  mainRef: RefObject<HTMLElement | null>;
   pullChange: number;
   isLoading: boolean;
   activeDashboard?: Dashboard;
@@ -54,6 +54,8 @@ const MainContent: React.FC<MainContentProps> = ({
 }) => {
   const isHomeDashboard = activeDashboard?.id === 'default';
   const widgetIds = useMemo(() => currentWidgets.map(w => w.id), [currentWidgets]);
+  // Built once per update and shared by every widget card (O(1) lookups)
+  const commandsById = useMemo(() => new Map(commands.map(c => [String(c.id), c])), [commands]);
   const safeBgImage = useMemo(() => {
     const raw = activeDashboard?.backgroundImage?.trim();
     if (!raw || !/^https?:\/\//i.test(raw)) return undefined;
@@ -169,6 +171,7 @@ const MainContent: React.FC<MainContentProps> = ({
                       <WidgetCard
                         widget={widget}
                         commands={commands}
+                        commandsById={commandsById}
                         scenarios={scenarios}
                         settings={settings}
                         editMode={isEditMode}

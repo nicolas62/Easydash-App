@@ -31,7 +31,8 @@ const AlertsTab: React.FC<AlertsTabProps> = ({ commands, historyRefreshKey }) =>
     const [editingRule, setEditingRule]   = useState<AlertRule | undefined>();
     const [activeView, setActiveView]     = useState<'rules' | 'history' | 'push'>('rules');
 
-    const { isSupported, pushAvailable, isSubscribed, isLoading: pushLoading, permission, deviceId, subscribe, unsubscribe, sendTest, fetchDevices } = useAlertSubscription();
+    const { isSupported, pushAvailable, isSubscribed, isLoading: pushLoading, permission, deviceId, error: pushError, subscribe, unsubscribe, sendTest, fetchDevices } = useAlertSubscription();
+    const isInsecureContext = typeof window !== 'undefined' && !window.isSecureContext;
     const [devices, setDevices]       = useState<PushDeviceInfo[]>([]);
     const [devicesLoaded, setDevicesLoaded] = useState(false);
 
@@ -185,9 +186,11 @@ const AlertsTab: React.FC<AlertsTabProps> = ({ commands, historyRefreshKey }) =>
                             <div>
                                 <p className="text-sm font-medium text-content-primary">Push non disponible</p>
                                 <p className="text-xs text-content-secondary mt-0.5">
-                                    {!isSupported
-                                        ? 'Votre navigateur ne supporte pas les notifications push.'
-                                        : 'Le serveur n\'a pas de clés VAPID configurées. Ajoutez VAPID_PUBLIC_KEY et VAPID_PRIVATE_KEY aux variables d\'environnement.'}
+                                    {isInsecureContext
+                                        ? 'Les notifications push nécessitent un accès HTTPS (EasyDash est ouvert ici en HTTP). Les alertes détectées sur cet appareil sont malgré tout envoyées aux autres appareils abonnés de votre foyer.'
+                                        : !isSupported
+                                            ? 'Votre navigateur ne supporte pas les notifications push.'
+                                            : 'Le serveur n\'a pas de clés VAPID configurées. Ajoutez VAPID_PUBLIC_KEY et VAPID_PRIVATE_KEY aux variables d\'environnement.'}
                                 </p>
                             </div>
                         </div>
@@ -205,6 +208,10 @@ const AlertsTab: React.FC<AlertsTabProps> = ({ commands, historyRefreshKey }) =>
                                         : <span className="text-xs text-content-secondary">Non abonné</span>
                                     }
                                 </div>
+
+                                {pushError && (
+                                    <p className="text-xs text-red-400">{pushError}</p>
+                                )}
 
                                 {permission === 'denied' && (
                                     <p className="text-xs text-orange-400">
@@ -269,7 +276,7 @@ const AlertsTab: React.FC<AlertsTabProps> = ({ commands, historyRefreshKey }) =>
 
                             {/* Help text */}
                             <p className="text-xs text-content-secondary opacity-60">
-                                Les notifications push fonctionnent même lorsque l'application est fermée, pour les règles configurées avec le canal "Notification" ou "Les deux".
+                                Les notifications push fonctionnent même lorsque l'application est fermée, pour les règles configurées avec le canal "Notification" ou "Les deux". Les appareils configurés avec la même clé API Jeedom (en local HTTP comme en externe HTTPS) forment un même foyer et reçoivent les mêmes alertes.
                             </p>
                         </>
                     )}

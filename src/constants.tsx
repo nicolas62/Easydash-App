@@ -117,4 +117,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
     imgbbApiKey: ''
 };
 
-export const APP_VERSION = '1.0.2';
+// Single source of truth: package.json (injected by Vite at build time)
+export const APP_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0-dev';

@@ -2,5 +2,13 @@ node_modules
 dist
 dist-server
 .git
+.github
+.agent
 .env
 *.local
+data
+coverage
+*.log
+e2e
+test-results
+playwright-report

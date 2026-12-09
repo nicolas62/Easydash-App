@@ -1,14 +1,16 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense } from 'react';
 import ConfirmationModal from '../ConfirmationModal';
+import { lazyWithReload } from '../../utils/lazyWithReload';
 
-const SettingsModal      = lazy(() => import('../SettingsModal'));
-const WidgetEditorModal  = lazy(() => import('../WidgetEditorModal'));
-const DashboardModal     = lazy(() => import('../DashboardModal'));
-const HelpModal          = lazy(() => import('../HelpModal'));
-const ContactModal       = lazy(() => import('../ContactModal'));
-const ScenarioModal      = lazy(() => import('../ScenarioModal'));
-const ScenarioDetailsModal = lazy(() => import('../ScenarioDetailsModal'));
-const ReleaseNotesModal  = lazy(() => import('../ReleaseNotesModal'));
+// Each modal is mounted (and its code downloaded) only when it is opened.
+const SettingsModal      = lazyWithReload(() => import('../SettingsModal'));
+const WidgetEditorModal  = lazyWithReload(() => import('../WidgetEditorModal'));
+const DashboardModal     = lazyWithReload(() => import('../DashboardModal'));
+const HelpModal          = lazyWithReload(() => import('../HelpModal'));
+const ContactModal       = lazyWithReload(() => import('../ContactModal'));
+const ScenarioModal      = lazyWithReload(() => import('../ScenarioModal'));
+const ScenarioDetailsModal = lazyWithReload(() => import('../ScenarioDetailsModal'));
+const ReleaseNotesModal  = lazyWithReload(() => import('../ReleaseNotesModal'));
 import { AppSettings, Dashboard, WidgetConfig, JeedomEqLogic, JeedomCommand, JeedomScenario } from '../../types';
 
 interface ModalsProps {
@@ -20,7 +22,7 @@ interface ModalsProps {
   widgets: WidgetConfig[];
   commands: JeedomCommand[];
   alertHistoryRefreshKey?: number;
-  onImportConfig: (data: any, mode: 'replace' | 'merge') => void;
+  onImportConfig: (data: any, mode: 'replace' | 'merge', options?: { keepApiKey?: boolean }) => void;
   isWidgetEditorOpen: boolean;
   closeWidgetEditor: () => void;
   editingWidget?: WidgetConfig;
@@ -104,7 +106,7 @@ const Modals: React.FC<ModalsProps> = ({
 }) => {
   return (
     <Suspense fallback={null}>
-      <SettingsModal
+      {isSettingsOpen && <SettingsModal
         isOpen={isSettingsOpen}
         onClose={closeSettings}
         settings={settings}
@@ -114,8 +116,8 @@ const Modals: React.FC<ModalsProps> = ({
         commands={commands}
         alertHistoryRefreshKey={alertHistoryRefreshKey}
         onImport={onImportConfig}
-      />
-      <WidgetEditorModal
+      />}
+      {isWidgetEditorOpen && <WidgetEditorModal
         isOpen={isWidgetEditorOpen}
         onClose={closeWidgetEditor}
         initialData={editingWidget}
@@ -124,14 +126,14 @@ const Modals: React.FC<ModalsProps> = ({
         availableScenarios={scenarios}
         dashboardId={activeDashboardId}
         settings={settings}
-      />
-      <DashboardModal
+      />}
+      {isDashboardModalOpen && <DashboardModal
         isOpen={isDashboardModalOpen}
         onClose={closeDashboardModal}
         initialData={editingDashboard}
         onSave={onSaveDashboard}
         imgbbApiKey={settings.imgbbApiKey}
-      />
+      />}
       <ConfirmationModal
         isOpen={!!deleteWidgetId}
         onConfirm={confirmDeleteWidget}
@@ -147,20 +149,20 @@ const Modals: React.FC<ModalsProps> = ({
         message={`Supprimer "${dashboardToDelete?.name}" et tous ses widgets ?`}
         confirmLabel="Supprimer"
       />
-      <HelpModal isOpen={isHelpModalOpen} onClose={closeHelpModal} />
-      <ContactModal isOpen={isContactModalOpen} onClose={closeContactModal} />
-      <ScenarioModal
+      {isHelpModalOpen && <HelpModal isOpen={isHelpModalOpen} onClose={closeHelpModal} />}
+      {isContactModalOpen && <ContactModal isOpen={isContactModalOpen} onClose={closeContactModal} />}
+      {isScenarioModalOpen && <ScenarioModal
         isOpen={isScenarioModalOpen}
         onClose={closeScenarioModal}
         settings={settings}
-      />
-      <ScenarioDetailsModal
+      />}
+      {isScenarioDetailsOpen && <ScenarioDetailsModal
         isOpen={isScenarioDetailsOpen}
         onClose={closeScenarioDetails}
         scenario={selectedScenario}
         settings={settings}
         onUpdate={() => {}}
-      />
+      />}
       <ConfirmationModal
         isOpen={isResetConfirmationOpen}
         onConfirm={performResetConfig}
@@ -169,7 +171,7 @@ const Modals: React.FC<ModalsProps> = ({
         message="Toute votre configuration locale (widgets, dashboards) sera perdue. Les données sur votre Jeedom ne seront pas affectées. Continuer ?"
         confirmLabel="Réinitialiser"
       />
-      <ReleaseNotesModal isOpen={isReleaseNotesOpen} onClose={closeReleaseNotes} />
+      {isReleaseNotesOpen && <ReleaseNotesModal isOpen={isReleaseNotesOpen} onClose={closeReleaseNotes} />}
     </Suspense>
   );
 };
